@@ -85,8 +85,8 @@ priv fn write_register(mut m: Machine, p: u32, v: u32, n: u32) {
         0x040 => Sio.write(mut m, v & 0xFF)
         0x048 => { if shift != 0 { m.sio.control(v & 0xFFFF) } else { m.sio.mode = v & 0xFFFF } }
         0x04C => { m.sio.baud = word >> 16 }
-        // Writing a 0 takes away a request.
-        0x070 => { m.irq_status &= merge(0xFFFF_FFFF, p, v, n) }
+        // Writing a 0 takes away a request. Here a byte counts as a halfword.
+        0x070 => { m.irq_status &= merge(0xFFFF_FFFF, p, v, std.num.max(n, 2)) }
         0x074 => {
             m.irq_mask = word & 0x7FF
             m.kick()
