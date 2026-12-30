@@ -83,12 +83,12 @@ fn mdec_block(m: M, at: u64, qt: u32, mut out: [i32; 64]) -> u64 {
     while true {
         if q == 0 { v = s10(w) * 2 }
         blk[(if q == 0 { k } else { ZIG[k & 63].to_u32() }) & 63] = std.num.clamp(v, -1024, 1023)
-        if p >= len { break }
+        if p >= len || k == 63 { break }
         w = m.min[p].to_u32()
         p += 1
         k += (w >> 10) + 1
         if k > 63 { break }
-        v = (s10(w) * m.mqt[(qt + k) & 127].to_i32() * q + 4) >> 3
+        v = (s10(w) * m.mqt[(qt + k) & 127].to_i32() * q + 4) / 8
     }
     let tmp: [i32; 64] = [0; 64]
     idct(blk, mut tmp, m.mst)
@@ -115,58 +115,63 @@ fn mdec_decode(mut m: M) {
         m.mop = 0
     }
     let depth = (m.mcmd >> 27) & 3
-    let flip: u32 = if (m.mcmd & 0x400_0000) != 0 { 0 } else { 0x80 }
+    let flip: u32 = if (m.mcmd & 0x400_0000) != 0 { 0 } else { 0x80_8080 }
+    let deep = depth == 2
     let top: u32 = if (m.mcmd & 0x200_0000) != 0 { 0x8000 } else { 0 }
     let p: u64 = 0
     let len = m.min.len()
     let cr: [i32; 64] = [0; 64]
     let cb: [i32; 64] = [0; 64]
     let ys: [i32; 64] = [0; 64]
-    // One macroblock as bytes, and how many of them count.
-    let px: [u8; 768] = [0; 768]
+    let luma: [i32; 256] = [0; 256]
     while true {
         while p < len && m.min[p] == 0xFE00 { p += 1 }
         if p >= len { break }
         if depth < 2 {
             p = mdec_block(m, p, 0, mut ys)
-            for i in 0..64u32 { px[i] = (std.num.clamp(ys[i], -128, 127).to_u32() ^ flip).to_u8() }
-            if depth == 0 {
-                for i in 0..8u32 {
-                    let w: u32 = 0
-                    for k in 0..8u32 { w |= (px[i * 8 + k].to_u32() >> 4) << (k * 4) }
+            // Eight pixels of 4 bits to a word, or four of 8 bits.
+            let each: u32 = if depth == 0 { 4 } else { 8 }
+            let w: u32 = 0
+            for i in 0..64u32 {
+                let q = (std.num.clamp(ys[i], -128, 127).to_u32() ^ flip) & 255
+                w |= (q >> (8 - each)) << (i * each)
+                if ((i + 1) * each) % 32 == 0 {
                     m.mout.push(w)
+                    w = 0
                 }
-            } else { for i in 0..16u32 { m.mout.push(px32(px, i * 4)) } }
+            }
         } else {
             p = mdec_block(m, p, 64, mut cr)
             p = mdec_block(m, p, 64, mut cb)
             for n in 0..4u32 {
                 p = mdec_block(m, p, 0, mut ys)
-                for i in 0..64u32 {
-                    let x = (n & 1) * 8 + (i & 7)
-                    let y = (n >> 1) * 8 + (i >> 3)
-                    let c = (y >> 1) * 8 + (x >> 1)
-                    let (u, v) = (cb[c & 63], cr[c & 63])
-                    let l = ys[i]
-                    let o = (y * 16 + x) * 3
-                    px[o % 768] = (std.num.clamp(l + ((v * 1435) >> 10), -128, 127).to_u32() ^ flip).to_u8()
-                    px[(o + 1) % 768] = (std.num.clamp(l - ((u * 352 + v * 731) >> 10), -128, 127).to_u32() ^ flip).to_u8()
-                    px[(o + 2) % 768] = (std.num.clamp(l + ((u * 1815) >> 10), -128, 127).to_u32() ^ flip).to_u8()
-                }
+                for i in 0..64u32 { luma[((n >> 1) * 128 + (n & 1) * 8 + (i >> 3) * 16 + (i & 7)) & 255] = ys[i] }
             }
-            if depth == 2 { for i in 0..192u32 { m.mout.push(px32(px, i * 4)) } } else {
-                for i in 0..128u32 { m.mout.push(px15(px, i * 6) | (px15(px, i * 6 + 3) << 16) | top | (top << 16)) }
+            for y in 0..16u32 {
+                let u: [i32; 16] = [0; 16]
+                let v: [i32; 16] = [0; 16]
+                for x in 0..16u32 {
+                    u[x] = cb[(y >> 1) * 8 + (x >> 1)]
+                    v[x] = cr[(y >> 1) * 8 + (x >> 1)]
+                }
+                let c: [u32; 16] = [0; 16]
+                for x in 0..16u32 {
+                    let l = luma[y * 16 + x]
+                    let r = std.num.clamp(l + ((v[x] * 1435) >> 10), -128, 127).to_u32() & 255
+                    let g = std.num.clamp(l - ((u[x] * 352 + v[x] * 731) >> 10), -128, 127).to_u32() & 255
+                    let b = std.num.clamp(l + ((u[x] * 1815) >> 10), -128, 127).to_u32() & 255
+                    let q = (r | (g << 8) | (b << 16)) ^ flip
+                    c[x] = if deep { q } else { ((q >> 3) & 0x1F) | ((q >> 6) & 0x3E0) | ((q >> 9) & 0x7C00) | top }
+                }
+                if deep {
+                    for x in 0..4u32 {
+                        let (a, b, d, e) = (c[x * 4], c[x * 4 + 1], c[x * 4 + 2], c[x * 4 + 3])
+                        m.mout.push(a | (b << 24))
+                        m.mout.push((b >> 8) | (d << 16))
+                        m.mout.push((d >> 16) | (e << 8))
+                    }
+                } else { for x in 0..8u32 { m.mout.push(c[x * 2] | (c[x * 2 + 1] << 16)) } }
             }
         }
     }
-}
-
-@overflow(wrap) @inline
-fn px32(p: [u8; 768], i: u32) -> u32 {
-    p[i % 768].to_u32() | (p[(i + 1) % 768].to_u32() << 8) | (p[(i + 2) % 768].to_u32() << 16) | (p[(i + 3) % 768].to_u32() << 24)
-}
-
-@overflow(wrap) @inline
-fn px15(p: [u8; 768], i: u32) -> u32 {
-    (p[i % 768].to_u32() >> 3) | ((p[(i + 1) % 768].to_u32() >> 3) << 5) | ((p[(i + 2) % 768].to_u32() >> 3) << 10)
 }
