@@ -41,8 +41,8 @@ pub struct CdDrive {
     /// The only XA file and channel to play, if the mode says so.
     pub filter_file: u32
     pub filter_channel: u32
-    /// The last two samples on the left and on the right, and the place between two samples.
-    pub xa_history: [i32; 4]
+    /// On the left and on the right, and the place between two samples.
+    pub xa_history: [Adpcm; 2]
     pub xa_phase: u32
 }
 
@@ -329,45 +329,35 @@ pub fn CdDrive.next_sector(mut m: Machine, t: u64) needs { Sys } {
     m.events[EVENT_CD_SECTOR] = std.num.max(t, m.clock - SECTOR_CYCLES / 4) + sector_time(m)
 }
 
-@overflow(wrap)
-pub fn Spu.push_cd(mut spu: Spu, l: i16, r: i16) {
-    let n = (spu.cd_write + 1) & 0x7FFF
-    if n == spu.cd_read { return }
-    spu.cd_audio[(spu.cd_write * 2) & 0xFFFF] = l
-    spu.cd_audio[(spu.cd_write * 2 + 1) & 0xFFFF] = r
-    spu.cd_write = n
-}
-
-/// 18 groups of 4-bit ADPCM, at 37.8 or 18.9 kHz, stretched to 44.1 kHz.
+/// 18 groups of ADPCM sound, at 37.8 or 18.9 kHz, stretched to 44.1 kHz.
 @overflow(wrap)
 priv fn play_xa(mut m: Machine) {
-    let code = m.cd.sector[19]
-    if (code & 0x30) != 0 { return }
-    // 0 or 1. With stereo, the two sides take turns, in the units of a group as in `pcm`.
-    let stereo = (code & 1).to_u64()
-    let rate: u32 = if (code & 4) != 0 { 18_900 } else { 37_800 }
-    let pcm: [i16; 256] = [0; 256]
-    for g in 0..18u64 {
-        let o = 24 + g * 128
-        for u in 0..8u64 {
+    let format = m.cd.sector[19]
+    // Sound with 8 bits for a sample is left out.
+    if (format & 0x30) != 0 { return }
+    let sides: u64 = if (format & 1) != 0 { 2 } else { 1 }
+    let rate: u32 = if (format & 4) != 0 { 18_900 } else { 37_800 }
+    let samples: [[i16; 256]; 2] = [[0; 256]; 2]
+    for group in 0..18u64 {
+        let start = 24 + group * 128
+        // Eight units of 28 samples. In stereo, left and right take turns.
+        for unit in 0..8u64 {
             // Only the first four filters exist here.
-            let head = m.cd.sector[o + 4 + u].to_u32() & 0x3F
-            let side = u & stereo
-            let first = (u >> stereo) * 28
-            let (s1, s2) = (m.cd.xa_history[side * 2], m.cd.xa_history[side * 2 + 1])
+            let head = m.cd.sector[start + 4 + unit].to_u32() & 0x3F
+            let side = unit % sides
+            let first = unit / sides * 28
+            let history = m.cd.xa_history[side & 1]
             for i in 0..28u64 {
-                let n = m.cd.sector[o + 16 + i * 4 + (u >> 1)].to_u32() >> ((u & 1) * 4).to_u32()
-                decode_adpcm(n, head, mut s1, mut s2)
-                pcm[(((first + i) << stereo) | side) & 255] = s1.to_i16()
+                let bits = m.cd.sector[start + 16 + i * 4 + unit / 2].to_u32() >> ((unit & 1) * 4).to_u32()
+                samples[side & 1][(first + i) & 255] = history.next(bits, head)
             }
-            m.cd.xa_history[side * 2] = s1
-            m.cd.xa_history[side * 2 + 1] = s2
+            m.cd.xa_history[side & 1] = history
         }
-        for i in 0..224 >> stereo {
+        for i in 0..224 / sides {
             m.cd.xa_phase += 44_100
             while m.cd.xa_phase >= rate {
                 m.cd.xa_phase -= rate
-                m.spu.push_cd(pcm[(i << stereo) & 255], pcm[((i << stereo) | stereo) & 255])
+                m.spu.push_cd(samples[0][i & 255], samples[(sides - 1) & 1][i & 255])
             }
         }
     }

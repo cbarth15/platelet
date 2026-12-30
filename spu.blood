@@ -14,6 +14,7 @@ pub struct Spu {
     pub cd_read: u32
     pub cd_write: u32
 
+    /// As they were written. The first 16 bytes are for voice 0, and so on.
     pub registers: [u16; 512]
     pub voices: [Voice; 24]
     /// Finished sound, 44.1 kHz stereo, taken away after each frame.
@@ -30,41 +31,50 @@ pub struct Voice {
     pub repeat_address: u32
     /// In the block, in 4096ths of a sample.
     pub position: u32
-    /// The envelope: how loud, 0 silent, 1 attack, 2 decay, 3 sustain, 4 release, and samples until its next step.
+    /// The envelope: how loud, in which phase, and samples until its next step.
     pub level: i32
-    pub phase: u32
+    pub phase: Voice.Phase
     pub wait: u32
     /// The decoded block from 1 on, after the last sample of the one before.
     pub samples: [i16; 32]
 }
 
-priv const ADPCM_LAST: [i32; 8] = [0, 60, 115, 98, 122, 0, 0, 0]
-priv const ADPCM_OLDER: [i32; 8] = [0, 0, -52, -55, -60, 0, 0, 0]
+@repr(u32)
+@derive(Copy)
+pub enum Voice.Phase { Silent, Attack, Decay, Sustain, Release }
 
-/// Decode the 4-bit sample in the low bits of `n`. `head` holds its block's shift and filter; `s1` and `s2` are the two
-/// samples before it.
+/// CPU cycles for a sample.
+priv const SAMPLE_CYCLES: u64 = 768
+/// Where the block of a voice ends.
+priv const BLOCK_END: u32 = 28 << 12
+/// The control register, by its address after 0x1F801C00, like all of them here.
+priv const SPU_CONTROL: u32 = 0x1AA
+
+@inline(always)
+priv fn Spu.register(spu: Spu, p: u32) -> u32 { spu.registers[(p >> 1) & 511].to_u32() }
+
+/// Two registers with a bit for each voice.
+priv fn Spu.voice_bits(spu: Spu, p: u32) -> u32 { spu.register(p) | (spu.register(p + 2) << 16) }
+
+/// A volume register, as 15 bits with a sign. If it asks for a sweep, that's simply loud.
 @overflow(wrap)
 @inline(always)
-pub fn decode_adpcm(n: u32, head: u32, mut s1: i32, mut s2: i32) {
-    let shift = (if (head & 15) > 12 { 9 } else { head & 15 }).to_i32()
-    let filter = (head >> 4) & 7
-    let t = (n << 12).to_i16().to_i32() >> shift
-    let s = std.num.clamp(t + ((s1 * ADPCM_LAST[filter] + s2 * ADPCM_OLDER[filter] + 32) >> 6), -32768, 32767)
-    s2 = s1
-    s1 = s
+priv fn Spu.volume(spu: Spu, p: u32) -> i32 {
+    let v = spu.register(p)
+    if v >= 0x8000 { 0x7FFF } else { (v << 1).to_i16().to_i32() }
 }
 
 /// Does the program want to know when the sound hardware reaches some address?
-pub fn Spu.may_interrupt(spu: Spu) -> bool { (spu.registers[0xD5] & 0x40) != 0 }
+pub fn Spu.may_interrupt(spu: Spu) -> bool { (spu.register(SPU_CONTROL) & 0x40) != 0 }
 
-@overflow(wrap)
 pub fn Spu.read(m: Machine, p: u32) -> u32 {
     if p < 0x180 && (p & 15) == 12 { return m.spu.voices[(p >> 4) % 24].level.to_u32() & 0xFFFF }
     match p {
         0x19C => m.spu.ended & 0xFFFF
         0x19E => m.spu.ended >> 16
-        0x1AE => (m.spu.registers[0xD5].to_u32() & 0x3F) | (if (m.irq_status & IRQ_SPU) != 0 { 0x40 } else { 0 })
-        _ => m.spu.registers[(p >> 1) & 511].to_u32()
+        // The status.
+        0x1AE => (m.spu.register(SPU_CONTROL) & 0x3F) | (if (m.irq_status & IRQ_SPU) != 0 { 0x40 } else { 0 })
+        _ => m.spu.register(p)
     }
 }
 
@@ -80,179 +90,221 @@ pub fn Spu.write(mut m: Machine, p: u32, v: u32) {
     let chosen = v << ((p & 2) * 8)
     match p {
         0x188 | 0x18A => {
-            for i in 0..24u32 { if ((chosen >> i) & 1) != 0 {
-                m.spu.voices[i].address = m.spu.registers[i * 8 + 3].to_u32() << 3
-                m.spu.voices[i].position = 28 << 12
-                m.spu.voices[i].phase = 1
-                m.spu.voices[i].level = 0
-                m.spu.voices[i].wait = 0
-                m.spu.voices[i].samples[27] = 0
-                m.spu.voices[i].samples[28] = 0
-            } }
+            for i in 0..24u32 { if ((chosen >> i) & 1) != 0 { m.spu.start_voice(i) } }
             m.spu.ended &= ~chosen
         }
-        0x18C | 0x18E => { for i in 0..24u32 { if ((chosen >> i) & 1) != 0 && m.spu.voices[i].phase != 0 {
-            m.spu.voices[i].phase = 4
-            m.spu.voices[i].wait = 0
-        } } }
+        0x18C | 0x18E => {
+            for i in 0..24u32 {
+                if ((chosen >> i) & 1) != 0 && !(m.spu.voices[i].phase is .Silent) {
+                    m.spu.voices[i].phase = .Release
+                    m.spu.voices[i].wait = 0
+                }
+            }
+        }
         0x1A6 => { m.spu.transfer_address = v << 3 }
         0x1A8 => {
             m.spu.ram[m.spu.transfer_address & 0x7_FFFF] = v.to_u8()
             m.spu.ram[(m.spu.transfer_address + 1) & 0x7_FFFF] = (v >> 8).to_u8()
             m.spu.transfer_address += 2
         }
-        0x1AA => { if m.spu.may_interrupt() { m.plan_line(m.line_at(m.clock) + 1) } }
+        SPU_CONTROL => { if m.spu.may_interrupt() { m.plan_line(m.line_at(m.clock) + 1) } }
         _ => {}
     }
 }
 
-/// Decode the next 28 samples of a voice. Slot 0 keeps the previous block's last one, to interpolate from.
+priv fn Spu.start_voice(mut spu: Spu, i: u32) {
+    spu.voices[i].address = spu.register(i * 16 + 6) << 3
+    // At the end of a silent block.
+    spu.voices[i].position = BLOCK_END
+    spu.voices[i].samples[27] = 0
+    spu.voices[i].samples[28] = 0
+    spu.voices[i].phase = .Attack
+    spu.voices[i].level = 0
+    spu.voices[i].wait = 0
+}
+
+/// Add a sample from a CD, unless there are too many.
 @overflow(wrap)
-priv fn decode_samples(mut m: Machine, i: u32) {
-    let a = m.spu.voices[i].address & 0x7_FFF0
-    let head = m.spu.ram[a].to_u32()
-    let flag = m.spu.ram[a | 1].to_u32()
-    if m.spu.may_interrupt() && ((m.spu.registers[0xD2].to_u32() << 3) & 0x7_FFF0) == a { m.raise(IRQ_SPU) }
-    let (s1, s2) = (m.spu.voices[i].samples[28].to_i32(), m.spu.voices[i].samples[27].to_i32())
+pub fn Spu.push_cd(mut spu: Spu, left: i16, right: i16) {
+    let next = (spu.cd_write + 1) & 0x7FFF
+    if next == spu.cd_read { return }
+    spu.cd_audio[(spu.cd_write * 2) & 0xFFFF] = left
+    spu.cd_audio[(spu.cd_write * 2 + 1) & 0xFFFF] = right
+    spu.cd_write = next
+}
+
+/// Decode the next block of a voice. Slot 0 keeps the last sample of the block before, to interpolate from.
+@overflow(wrap)
+priv fn decode_block(mut m: Machine, i: u32) {
+    let address = m.spu.voices[i].address & 0x7_FFF0
+    let head = m.spu.ram[address].to_u32()
+    let flags = m.spu.ram[address | 1].to_u32()
+    if m.spu.may_interrupt() && ((m.spu.register(0x1A4) << 3) & 0x7_FFF0) == address { m.raise(IRQ_SPU) }
+    let history = Adpcm { last: m.spu.voices[i].samples[28].to_i32(), older: m.spu.voices[i].samples[27].to_i32() }
     m.spu.voices[i].samples[0] = m.spu.voices[i].samples[28]
     for k in 0..28u32 {
-        let n = m.spu.ram[(a + 2 + (k >> 1)) & 0x7_FFFF].to_u32() >> ((k & 1) * 4)
-        decode_adpcm(n, head, mut s1, mut s2)
-        m.spu.voices[i].samples[(k + 1) & 31] = s1.to_i16()
+        let bits = m.spu.ram[(address + 2 + (k >> 1)) & 0x7_FFFF].to_u32() >> ((k & 1) * 4)
+        m.spu.voices[i].samples[(k + 1) & 31] = history.next(bits, head)
     }
-    if (flag & 4) != 0 { m.spu.voices[i].repeat_address = a }
-    m.spu.voices[i].address = a + 16
-    if (flag & 1) != 0 {
+    // The flags: 1 the last block, 2 go on at the repeat address after it, 4 this is the repeat address.
+    if (flags & 4) != 0 { m.spu.voices[i].repeat_address = address }
+    m.spu.voices[i].address = address + 16
+    if (flags & 1) != 0 {
         m.spu.voices[i].address = m.spu.voices[i].repeat_address
         m.spu.ended |= 1 << i
-        if (flag & 2) == 0 { m.spu.voices[i].phase = 0 }
+        if (flags & 2) == 0 { m.spu.voices[i].phase = .Silent }
     }
 }
 
-/// One step of a voice's volume envelope `e`; returns how many samples it lasts.
+/// One step of a voice's envelope: changes the level, and returns how many samples that lasts.
 @overflow(wrap)
 @inline(always)
-priv fn envelope(mut m: Machine, i: u32, mut e: i32) -> u32 {
-    let lo = m.spu.registers[i * 8 + 4].to_u32()
-    let hi = m.spu.registers[i * 8 + 5].to_u32()
-    let (rate, st, down, ex): (u32, u32, bool, bool) = match m.spu.voices[i].phase {
-        1 => ((lo >> 10) & 31, (lo >> 8) & 3, false, (lo & 0x8000) != 0)
-        2 => ((lo >> 4) & 15, 0, true, true)
-        3 => ((hi >> 8) & 31, (hi >> 6) & 3, (hi & 0x4000) != 0, (hi & 0x8000) != 0)
-        _ => (hi & 31, 0, true, (hi & 0x20) != 0)
+priv fn step_envelope(mut m: Machine, i: u32, mut level: i32) -> u32 {
+    let settings = m.spu.voice_bits(i * 16 + 8)
+    // How slow, from 0 to 31; how much less than the largest step, from 0 to 3; and the shape.
+    let (rate, less, falls, exponential): (u32, i32, bool, bool) = match m.spu.voices[i].phase {
+        .Attack => ((settings >> 10) & 31, ((settings >> 8) & 3).to_i32(), false, (settings & 0x8000) != 0)
+        .Decay => ((settings >> 4) & 15, 0, true, true)
+        .Sustain => {
+            let less = ((settings >> 22) & 3).to_i32()
+            ((settings >> 24) & 31, less, (settings & 0x4000_0000) != 0, (settings & 0x8000_0000) != 0)
+        }
+        .Release | .Silent => ((settings >> 16) & 31, 0, true, (settings & 0x20_0000) != 0)
     }
-    let wait: u32 = if rate > 11 { 1 << (rate - 11) } else { 1 }
-    let d = (if down { st.to_i32() - 8 } else { 7 - st.to_i32() }) << (if rate < 11 { 11 - rate } else { 0 }).to_i32()
-    if ex {
-        if down { d = (d * e) >> 15 } else if e > 0x6000 { wait *= 4 }
+    let samples: u32 = if rate > 11 { 1 << (rate - 11) } else { 1 }
+    let step = (if falls { less - 8 } else { 7 - less }) << (if rate < 11 { 11 - rate } else { 0 }).to_i32()
+    if exponential {
+        if falls { step = (step * level) >> 15 } else if level > 0x6000 { samples *= 4 }
     }
-    e = std.num.clamp(e + d, 0, 0x7FFF)
+    level = std.num.clamp(level + step, 0, 0x7FFF)
     match m.spu.voices[i].phase {
-        1 => { if e == 0x7FFF { m.spu.voices[i].phase = 2 } }
-        2 => { if e <= ((lo & 15) + 1).to_i32() * 0x800 { m.spu.voices[i].phase = 3 } }
-        4 => { if e == 0 { m.spu.voices[i].phase = 0 } }
-        _ => {}
+        .Attack => { if level == 0x7FFF { m.spu.voices[i].phase = .Decay } }
+        .Decay => { if level <= ((settings & 15) + 1).to_i32() * 0x800 { m.spu.voices[i].phase = .Sustain } }
+        .Release => { if level == 0 { m.spu.voices[i].phase = .Silent } }
+        .Sustain | .Silent => {}
     }
-    wait
+    samples
 }
-
-@overflow(wrap)
-@inline(always)
-priv fn volume(v: u16) -> i32 { if v >= 0x8000 { 0x7FFF } else { (v << 1).to_i16().to_i32() } }
 
 /// Make every sample that is due by now.
 @overflow(wrap)
 pub fn Spu.run(mut m: Machine) {
-    while m.spu.synced_at + 768 <= m.clock {
-        let n = std.num.min((m.clock - m.spu.synced_at) / 768, 64).to_u32()
-        m.spu.synced_at += n.to_u64() * 768
+    while m.spu.synced_at + SAMPLE_CYCLES <= m.clock {
+        let n = std.num.min((m.clock - m.spu.synced_at) / SAMPLE_CYCLES, 64).to_u32()
+        m.spu.synced_at += n.to_u64() * SAMPLE_CYCLES
         mix(mut m, n)
     }
 }
 
-/// Mix `n` samples, up to 64, one voice after the other.
-@overflow(wrap)
+/// Up to 64 samples in progress.
+priv struct Batch {
+    n: u32
+    left: [i32; 64]
+    right: [i32; 64]
+    noise: [i32; 64]
+    /// What the voice before this one sounds like: it can bend the pitch.
+    before: [i32; 64]
+}
+
+/// Mix `n` samples, one voice after the other.
 @inline(never)
 priv fn mix(mut m: Machine, n: u32) {
-    let ctl = m.spu.registers[0xD5].to_u32()
-    let l: [i32; 64] = [0; 64]
-    let r: [i32; 64] = [0; 64]
-    // The noise, and the output of the last voice, which can bend the pitch of the next.
-    let noise: [i32; 64] = [0; 64]
-    let last: [i32; 64] = [0; 64]
-    let non = m.spu.registers[0xCA].to_u32() | (m.spu.registers[0xCB].to_u32() << 16)
-    let pmon = m.spu.registers[0xC8].to_u32() | (m.spu.registers[0xC9].to_u32() << 16)
-    if non != 0 { for k in 0..n {
-        m.spu.noise_timer -= 4 + ((ctl >> 8) & 3)
-        if m.spu.noise_timer > 0x7FFF_FFFF {
-            m.spu.noise_timer += 0x2_0000 >> ((ctl >> 10) & 15)
-            let x = m.spu.noise
-            m.spu.noise = (x << 1) | (((x >> 15) ^ (x >> 12) ^ (x >> 11) ^ (x >> 10) ^ 1) & 1)
+    let batch = Batch { n, left: [0; 64], right: [0; 64], noise: [0; 64], before: [0; 64] }
+    if m.spu.voice_bits(0x194) != 0 { m.spu.make_noise(mut batch) }
+    for i in 0..24u32 { if !(m.spu.voices[i].phase is .Silent) { mix_voice(mut m, i, mut batch) } }
+    finish_batch(mut m, batch)
+}
+
+@overflow(wrap)
+priv fn Spu.make_noise(mut spu: Spu, mut batch: Batch) {
+    let control = spu.register(SPU_CONTROL)
+    for k in 0..batch.n {
+        spu.noise_timer -= 4 + ((control >> 8) & 3)
+        if spu.noise_timer > 0x7FFF_FFFF {
+            spu.noise_timer += 0x2_0000 >> ((control >> 10) & 15)
+            let x = spu.noise
+            spu.noise = (x << 1) | (((x >> 15) ^ (x >> 12) ^ (x >> 11) ^ (x >> 10) ^ 1) & 1)
         }
-        noise[k & 63] = m.spu.noise.to_i16().to_i32()
-    } }
-    for i in 0..24u32 {
-        if m.spu.voices[i].phase != 0 {
-            let bend = i > 0 && ((pmon >> i) & 1) != 0
-            let hiss = ((non >> i) & 1) != 0
-            let keep = ((pmon >> i) & 2) != 0
-            let pitch = std.num.min(m.spu.registers[i * 8 + 2].to_u32(), 0x4000)
-            let (vl, vr) = (volume(m.spu.registers[i * 8]), volume(m.spu.registers[i * 8 + 1]))
-            let e = m.spu.voices[i].level
-            let wait = m.spu.voices[i].wait
-            let p = m.spu.voices[i].position
-            let k: u32 = 0
-            while k < n {
-                while p >= 28 << 12 {
-                    p -= 28 << 12
-                    decode_samples(mut m, i)
-                }
-                if wait > 1 { wait -= 1 } else { wait = envelope(mut m, i, mut e) }
-                if m.spu.voices[i].phase == 0 {
-                    e = 0
-                    break
-                }
-                // The volume stays the same for `wait` samples, this one included.
-                let start = k
-                let stop = k + std.num.min(n - k, wait)
-                let (el, er) = ((e * vl) >> 15, (e * vr) >> 15)
-                if (el | er) == 0 && !keep {
-                    p += pitch * (stop - k)
-                    k = stop
-                }
-                while k < stop && p < 28 << 12 {
-                    let at = p >> 12
-                    let s = m.spu.voices[i].samples[at & 31].to_i32()
-                    s += ((m.spu.voices[i].samples[(at + 1) & 31].to_i32() - s) * (p & 4095).to_i32()) >> 12
-                    if hiss { s = noise[k & 63] }
-                    p += if bend { std.num.min((pitch.to_i32() * (last[k & 63] + 0x8000) >> 15).to_u32() & 0xFFFF, 0x4000) } else { pitch }
-                    if keep { last[k & 63] = (s * e) >> 15 }
-                    l[k & 63] += (s * el) >> 15
-                    r[k & 63] += (s * er) >> 15
-                    k += 1
-                }
-                wait -= k - start - 1
-            }
-            m.spu.voices[i].position = p
-            m.spu.voices[i].wait = wait
-            m.spu.voices[i].level = e
-        }
+        batch.noise[k & 63] = spu.noise.to_i16().to_i32()
     }
-    let on = (ctl & 0x4000) != 0
-    let (ml, mr) = (if on { volume(m.spu.registers[0xC0]) } else { 0 }, if on { volume(m.spu.registers[0xC1]) } else { 0 })
-    let cd = (ctl & 1) != 0 && !m.cd.muted
-    let (cl, cr) = (if cd { m.spu.registers[0xD8].to_i16().to_i32() } else { 0 }, if cd { m.spu.registers[0xD9].to_i16().to_i32() } else { 0 })
-    for k in 0..n {
-        let x = (l[k & 63] * ml) >> 15
-        let y = (r[k & 63] * mr) >> 15
+}
+
+@overflow(wrap)
+priv fn mix_voice(mut m: Machine, i: u32, mut batch: Batch) {
+    let n = batch.n
+    let bent_voices = m.spu.voice_bits(0x190)
+    let is_bent = i > 0 && ((bent_voices >> i) & 1) != 0
+    let bends_next = ((bent_voices >> i) & 2) != 0
+    let is_noise = ((m.spu.voice_bits(0x194) >> i) & 1) != 0
+    let (left, right) = (m.spu.volume(i * 16), m.spu.volume(i * 16 + 2))
+    let pitch = std.num.min(m.spu.register(i * 16 + 4), 0x4000)
+    let position = m.spu.voices[i].position
+    let level = m.spu.voices[i].level
+    let wait = m.spu.voices[i].wait
+    let k: u32 = 0
+    while k < n {
+        while position >= BLOCK_END {
+            position -= BLOCK_END
+            decode_block(mut m, i)
+        }
+        if wait > 1 { wait -= 1 } else { wait = step_envelope(mut m, i, mut level) }
+        if m.spu.voices[i].phase is .Silent {
+            level = 0
+            break
+        }
+        // The volume stays the same for `wait` samples, this one included.
+        let start = k
+        let stop = k + std.num.min(n - k, wait)
+        let (now_left, now_right) = ((level * left) >> 15, (level * right) >> 15)
+        if (now_left | now_right) == 0 && !bends_next {
+            position += pitch * (stop - k)
+            k = stop
+        }
+        while k < stop && position < BLOCK_END {
+            let at = position >> 12
+            let sample = m.spu.voices[i].samples[at & 31].to_i32()
+            let next = m.spu.voices[i].samples[(at + 1) & 31].to_i32()
+            sample += ((next - sample) * (position & 4095).to_i32()) >> 12
+            if is_noise { sample = batch.noise[k & 63] }
+            position += if is_bent {
+                let bent = (pitch.to_i32() * (batch.before[k & 63] + 0x8000)) >> 15
+                std.num.min(bent.to_u32() & 0xFFFF, 0x4000)
+            } else { pitch }
+            if bends_next { batch.before[k & 63] = (sample * level) >> 15 }
+            batch.left[k & 63] += (sample * now_left) >> 15
+            batch.right[k & 63] += (sample * now_right) >> 15
+            k += 1
+        }
+        wait -= k - start - 1
+    }
+    m.spu.voices[i].position = position
+    m.spu.voices[i].level = level
+    m.spu.voices[i].wait = wait
+}
+
+/// Add the sound of the CD, and give everything to the output.
+@overflow(wrap)
+priv fn finish_batch(mut m: Machine, batch: Batch) {
+    let control = m.spu.register(SPU_CONTROL)
+    let is_on = (control & 0x4000) != 0
+    let (left, right): (i32, i32) = if is_on { (m.spu.volume(0x180), m.spu.volume(0x182)) } else { (0, 0) }
+    let hears_cd = (control & 1) != 0 && !m.cd.muted
+    let (cd_left, cd_right): (i32, i32) = if hears_cd {
+        (m.spu.register(0x1B0).to_i16().to_i32(), m.spu.register(0x1B2).to_i16().to_i32())
+    } else { (0, 0) }
+    for k in 0..batch.n {
+        let x = (batch.left[k & 63] * left) >> 15
+        let y = (batch.right[k & 63] * right) >> 15
         if m.spu.cd_read != m.spu.cd_write {
-            x += (m.spu.cd_audio[(m.spu.cd_read * 2) & 0xFFFF].to_i32() * cl) >> 15
-            y += (m.spu.cd_audio[(m.spu.cd_read * 2 + 1) & 0xFFFF].to_i32() * cr) >> 15
+            let at = m.spu.cd_read * 2
+            x += (m.spu.cd_audio[at & 0xFFFF].to_i32() * cd_left) >> 15
+            y += (m.spu.cd_audio[(at + 1) & 0xFFFF].to_i32() * cd_right) >> 15
             m.spu.cd_read = (m.spu.cd_read + 1) & 0x7FFF
         }
         if m.spu.output_len < 4096 {
-            m.spu.output[(m.spu.output_len * 2) & 8191] = std.num.clamp(x, -32768, 32767).to_i16()
-            m.spu.output[(m.spu.output_len * 2 + 1) & 8191] = std.num.clamp(y, -32768, 32767).to_i16()
+            let at = m.spu.output_len * 2
+            m.spu.output[at & 8191] = std.num.clamp(x, -32768, 32767).to_i16()
+            m.spu.output[(at + 1) & 8191] = std.num.clamp(y, -32768, 32767).to_i16()
             m.spu.output_len += 1
         }
     }

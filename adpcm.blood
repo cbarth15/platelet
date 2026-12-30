@@ -1,0 +1,27 @@
+/// Sony's compressed sound, 4 bits for each sample. The voices and the sound of CD-ROM XA both use it.
+namespace platelet
+
+/// The last two samples, which the next one is based on.
+@repr(C)
+@derive(Copy)
+pub struct Adpcm {
+    pub last: i32
+    pub older: i32
+}
+
+// How much of each goes into the next one, in 64ths, for each filter.
+priv const ADPCM_LAST: [i32; 8] = [0, 60, 115, 98, 122, 0, 0, 0]
+priv const ADPCM_OLDER: [i32; 8] = [0, 0, -52, -55, -60, 0, 0, 0]
+
+/// The sample in the lowest 4 bits of `bits`. `head` holds the shift and the filter for its block.
+@overflow(wrap)
+@inline(always)
+pub fn Adpcm.next(mut adpcm: Adpcm, bits: u32, head: u32) -> i16 {
+    let shift = (if (head & 15) > 12 { 9 } else { head & 15 }).to_i32()
+    let filter = (head >> 4) & 7
+    let expected = (adpcm.last * ADPCM_LAST[filter] + adpcm.older * ADPCM_OLDER[filter] + 32) >> 6
+    let sample = std.num.clamp(((bits << 12).to_i16().to_i32() >> shift) + expected, -32768, 32767)
+    adpcm.older = adpcm.last
+    adpcm.last = sample
+    sample.to_i16()
+}
