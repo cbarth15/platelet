@@ -120,9 +120,9 @@ pub fn Window.show(w: Window, gpu: Gpu) needs { Sdl } {
     let _ = Sdl.clear(w.renderer)
     if !gpu.display_off {
         let screen = gpu.screen()
-        let texture = if (gpu.display_mode & 0x10) != 0 { w.texture24 } else { w.texture15 }
+        let texture = if gpu.is_deep() { w.texture24 } else { w.texture15 }
         let part: [i32; 4] = [0, 0, screen.width.to_i32(), screen.height.to_i32()]
-        let _ = Sdl.update_texture(texture, part, gpu.vram[screen.start..524288], 2048)
+        let _ = Sdl.update_texture(texture, part, gpu.vram[screen.start..VRAM_SIZE], 2048)
         let _ = Sdl.copy_texture(w.renderer, texture, part, 0)
     }
     Sdl.present(w.renderer)

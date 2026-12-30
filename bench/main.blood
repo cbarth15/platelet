@@ -82,7 +82,7 @@ priv fn bench(mut m: platelet.Machine, args: [str])
         std.sys.Fs.write_atomic("$prefix.wav", sound)?
         std.sys.Fs.write_atomic("$prefix.ppm", ppm(m.gpu))?
         let vram = std.bytes.Bytes.with_capacity(1 << 20)
-        for pixel in m.gpu.vram[..524288] { vram.push_u16_le(pixel) }
+        for pixel in m.gpu.vram[..platelet.VRAM_SIZE] { vram.push_u16_le(pixel) }
         std.sys.Fs.write_atomic("$prefix.vram", vram)?
     }
 }
@@ -111,11 +111,10 @@ priv fn ppm(gpu: platelet.Gpu) -> std.bytes.Bytes {
     let screen = gpu.screen()
     let out = std.bytes.Bytes.new()
     out.push_str("P6\n${screen.width} ${screen.height}\n255\n")
-    let deep = (gpu.display_mode & 0x10) != 0
     for y in 0..screen.height {
         for x in 0..screen.width {
             for k in 0..3u32 {
-                out.push_byte(if gpu.display_off { 0 } else if deep {
+                out.push_byte(if gpu.display_off { 0 } else if gpu.is_deep() {
                     let at = screen.start * 2 + y * 2048 + x * 3 + k
                     (gpu.vram[(at >> 1) & 0x7_FFFF] >> ((at & 1) * 8).to_u16()).to_u8()
                 } else {

@@ -7,8 +7,7 @@ pub struct Gpu {
     pub command: [u32; 16]
     pub command_len: u32
     pub command_size: u32
-    /// What the next word is: 0 part of a command, 1 pixels, 2 a corner of a polyline.
-    pub input: u32
+    pub input: Gpu.Input
     pub vertices: [Vertex; 4]
     pub upload: Transfer
     pub download: Transfer
@@ -45,6 +44,11 @@ pub struct Gpu {
     pub vram: [u16; 524304]
 }
 
+/// What the next word for the drawing port is: part of a command, two pixels, or a corner of a polyline.
+@repr(u32)
+@derive(Copy)
+pub enum Gpu.Input { Command, Upload, Polyline }
+
 @repr(C)
 @derive(Copy)
 pub struct Vertex {
@@ -67,11 +71,65 @@ pub struct Transfer {
     pub row: u32
 }
 
+// What a drawing command does: the first three bits of its code.
+priv const DRAW_POLYGON: u32 = 1
+priv const DRAW_LINE: u32 = 2
+priv const DRAW_SPRITE: u32 = 3
+priv const COPY: u32 = 4
+priv const UPLOAD: u32 = 5
+priv const DOWNLOAD: u32 = 6
+priv const CHANGE_SETTING: u32 = 7
+/// This one is alone in its group, so it's the whole code.
+priv const FILL: u32 = 2
+
+// The other bits, for drawing.
+priv const SHADED: u32 = 16
+/// Of a polygon.
+priv const FOUR_CORNERS: u32 = 8
+/// Of a line.
+priv const GOES_ON: u32 = 8
+priv const TEXTURED: u32 = 4
+priv const TRANSPARENT: u32 = 2
+/// Texels keep their colour.
+priv const RAW: u32 = 1
+
+/// Pixels in VRAM.
+pub const VRAM_SIZE: u32 = 0x8_0000
+
+/// Where a pixel is in VRAM. Past the edges it goes on at the other side.
+@inline(always)
+priv fn pixel_at(x: u32, y: u32) -> u32 { ((y & 511) << 10) | (x & 1023) }
+
 /// From two words of a command. A size of 0 means all of it.
 @overflow(wrap)
 priv fn Transfer.new(at: u32, size: u32) -> Transfer {
-    Transfer { x: at & 1023, y: (at >> 16) & 511, width: ((size - 1) & 1023) + 1, height: (((size >> 16) - 1) & 511) + 1, column: 0, row: 0 }
+    let (width, height) = (((size - 1) & 1023) + 1, (((size >> 16) - 1) & 511) + 1)
+    Transfer { x: at & 1023, y: (at >> 16) & 511, width, height, column: 0, row: 0 }
 }
+
+priv fn Transfer.is_done(t: Transfer) -> bool { t.row >= t.height }
+
+/// Where the next pixel is in VRAM.
+@overflow(wrap)
+priv fn Transfer.at(t: Transfer) -> u32 { pixel_at(t.x + t.column, t.y + t.row) }
+
+@overflow(wrap)
+priv fn Transfer.advance(mut t: Transfer, pixels: u32) {
+    t.column += pixels
+    if t.column == t.width {
+        t.column = 0
+        t.row += 1
+    }
+}
+
+/// 50 pictures a second instead of 60.
+pub fn Gpu.is_pal(gpu: Gpu) -> bool { (gpu.display_mode & 8) != 0 }
+
+/// 24-bit colour, for films.
+pub fn Gpu.is_deep(gpu: Gpu) -> bool { (gpu.display_mode & 0x10) != 0 }
+
+/// Every picture has only half of the lines, in turns.
+pub fn Gpu.is_interlaced(gpu: Gpu) -> bool { (gpu.display_mode & 0x20) != 0 }
 
 /// CPU cycles for each 11 ticks of the dot clock, divided by 7.
 pub fn Gpu.dot_divider(gpu: Gpu) -> u64 {
@@ -87,44 +145,45 @@ pub fn Gpu.dot_divider(gpu: Gpu) -> u64 {
 /// The status register, while scanline `line` is drawn.
 @overflow(wrap)
 pub fn Gpu.status(gpu: Gpu, line: u32) -> u32 {
-    let s = 0x1C00_0000 | (gpu.texture_page & 0x7FF) | (gpu.mask_set >> 4) | ((gpu.display_mode & 0x3F) << 17) | ((gpu.display_mode & 0x40) << 10) | (gpu.dma_direction << 29)
+    // It's always ready for more.
+    let s = 0x1C00_0000 | (gpu.texture_page & 0x7FF) | (gpu.mask_set >> 4) | (gpu.dma_direction << 29)
+    s |= ((gpu.display_mode & 0x3F) << 17) | ((gpu.display_mode & 0x40) << 10)
     if gpu.mask_check { s |= 0x1000 }
     if gpu.display_off { s |= 0x80_0000 }
     if gpu.dma_direction != 0 { s |= 0x200_0000 }
-    let odd = if (gpu.display_mode & 0x20) != 0 { gpu.field } else { line & 1 }
+    let odd = if gpu.is_interlaced() { gpu.field } else { line & 1 }
     if line < 240 && odd != 0 { s |= 0x8000_0000 }
-    if gpu.field != 0 || (gpu.display_mode & 0x20) == 0 { s |= 0x2000 }
+    if gpu.field != 0 || !gpu.is_interlaced() { s |= 0x2000 }
     s
 }
 
-@overflow(wrap)
+/// Two pixels of a download, or an answer if there is none.
 pub fn Gpu.read(mut gpu: Gpu) -> u32 {
-    if gpu.download.row >= gpu.download.height { return gpu.answer }
-    let v: u32 = 0
-    for k in 0..2u32 {
-        if gpu.download.row < gpu.download.height {
-            v |= gpu.vram[(((gpu.download.y + gpu.download.row) & 511) << 10) | ((gpu.download.x + gpu.download.column) & 1023)].to_u32() << (k * 16)
-            gpu.download.column += 1
-            if gpu.download.column == gpu.download.width {
-                gpu.download.column = 0
-                gpu.download.row += 1
-            }
-        }
-    }
-    v
+    if gpu.download.is_done() { return gpu.answer }
+    let first = gpu.next_pixel()
+    first | (gpu.next_pixel() << 16)
 }
 
+/// The next pixel of a download, or 0 after its end.
+priv fn Gpu.next_pixel(mut gpu: Gpu) -> u32 {
+    if gpu.download.is_done() { return 0 }
+    let pixel = gpu.vram[gpu.download.at()].to_u32()
+    gpu.download.advance(1)
+    pixel
+}
+
+/// The port for commands about the display, called GP1.
 @overflow(wrap)
 pub fn Gpu.gp1(mut gpu: Gpu, v: u32) {
     match (v >> 24) & 0x3F {
+        // Reset.
         0 => {
-            gpu.command_len = 0
-            gpu.input = 0
+            gpu.drop_command()
             gpu.display_off = true
             gpu.dma_direction = 0
             gpu.display_start = 0
             gpu.display_mode = 0
-            gpu.display_lines = 0x4_0010
+            gpu.display_lines = DEFAULT_LINES
             gpu.texture_page = 0
             gpu.texture_window = 0
             gpu.mask_set = 0
@@ -132,23 +191,30 @@ pub fn Gpu.gp1(mut gpu: Gpu, v: u32) {
             for i in 0..3u32 { gpu.area[i] = 0 }
             gpu.set_area()
         }
-        1 => {
-            gpu.command_len = 0
-            gpu.input = 0
-        }
+        1 => gpu.drop_command()
         3 => { gpu.display_off = (v & 1) != 0 }
         4 => { gpu.dma_direction = v & 3 }
         5 => { gpu.display_start = v & 0x7_FFFF }
         7 => { gpu.display_lines = v & 0xF_FFFF }
         8 => { gpu.display_mode = v & 0xFF }
+        // A question.
         0x10 => match v & 15 {
             2 => { gpu.answer = gpu.texture_window }
             3 | 4 | 5 => { gpu.answer = gpu.area[(v & 15) - 3] }
+            // The version of the GPU.
             7 => { gpu.answer = 2 }
             _ => {}
         }
         _ => {}
     }
+}
+
+/// `display_lines` after a reset: from line 16 to 256.
+pub const DEFAULT_LINES: u32 = 0x4_0010
+
+priv fn Gpu.drop_command(mut gpu: Gpu) {
+    gpu.command_len = 0
+    gpu.input = .Command
 }
 
 @overflow(wrap)
@@ -161,91 +227,91 @@ priv fn Gpu.set_area(mut gpu: Gpu) {
     gpu.offset_y = ((gpu.area[2] << 10).to_i32()) >> 21
 }
 
-/// Words in a command.
+/// The number of words in a command, by its code.
 @overflow(wrap)
 priv fn command_words(op: u32) -> u32 {
-    let tex: u32 = (op >> 2) & 1
+    let shaded = (op & SHADED) != 0
+    // One more for each corner.
+    let texture: u32 = if (op & TEXTURED) != 0 { 1 } else { 0 }
     match op >> 5 {
-        0 => if op == 2 { 3 } else { 1 }
-        1 => {
-            let n: u32 = if (op & 8) != 0 { 4 } else { 3 }
-            if (op & 16) != 0 { n * (2 + tex) } else { 1 + n * (1 + tex) }
+        DRAW_POLYGON => {
+            let corners: u32 = if (op & FOUR_CORNERS) != 0 { 4 } else { 3 }
+            if shaded { corners * (2 + texture) } else { 1 + corners * (1 + texture) }
         }
-        2 => if (op & 16) != 0 { 4 } else { 3 }
-        3 => 2 + tex + (if (op & 0x18) == 0 { 1 } else { 0 })
-        4 => 4
-        5 | 6 => 3
-        _ => 1
+        DRAW_LINE => if shaded { 4 } else { 3 }
+        // Only one of the four sizes comes with the command.
+        DRAW_SPRITE => 2 + texture + (if (op & 0x18) == 0 { 1 } else { 0 })
+        COPY => 4
+        UPLOAD | DOWNLOAD => 3
+        _ => if op == FILL { 3 } else { 1 }
     }
 }
 
+/// The port for drawing and pixels, called GP0.
 @overflow(wrap)
-pub fn Gpu.gp0(mut gpu: Gpu, w: u32) {
-    if gpu.input == 1 {
-        gpu.upload_word(w)
-        return
+pub fn Gpu.gp0(mut gpu: Gpu, word: u32) {
+    match gpu.input {
+        .Upload => gpu.upload_word(word)
+        .Polyline => gpu.continue_polyline(word)
+        .Command => {
+            if gpu.command_len == 0 { gpu.command_size = command_words(word >> 24) }
+            gpu.command[gpu.command_len & 15] = word
+            gpu.command_len += 1
+            if gpu.command_len >= gpu.command_size {
+                gpu.command_len = 0
+                gpu.run_command()
+            }
+        }
     }
-    if gpu.input == 2 {
-        gpu.continue_polyline(w)
-        return
-    }
-    if gpu.command_len == 0 { gpu.command_size = command_words(w >> 24) }
-    gpu.command[gpu.command_len & 15] = w
-    gpu.command_len += 1
-    if gpu.command_len < gpu.command_size { return }
-    gpu.command_len = 0
-    let c = gpu.command[0]
-    let op = c >> 24
+}
+
+/// Do what the finished command says. Apart from the loop that `gp0` belongs to.
+@overflow(wrap)
+@inline(never)
+priv fn Gpu.run_command(mut gpu: Gpu) {
+    let word = gpu.command[0]
+    let op = word >> 24
     match op >> 5 {
-        0 => { if op == 2 { gpu.fill_rectangle() } }
-        1 => gpu.draw_polygon(op)
-        2 => {
-            let g = (op & 16) != 0
-            gpu.vertices[0].colour = c
-            gpu.vertices[1].colour = if g { gpu.command[2] } else { c }
-            let end = if g { gpu.command[3] } else { gpu.command[2] }
-            gpu.draw_line(gpu.command[1], end, (op & 2) != 0)
-            gpu.command[1] = end
-            if (op & 8) != 0 { gpu.input = 2 }
-        }
-        3 => gpu.draw_sprite(op)
-        4 => gpu.copy_rectangle()
-        5 => {
+        DRAW_POLYGON => gpu.draw_polygon(op)
+        DRAW_LINE => gpu.start_line(op)
+        DRAW_SPRITE => gpu.draw_sprite(op)
+        COPY => gpu.copy_rectangle()
+        UPLOAD => {
             gpu.upload = Transfer.new(gpu.command[1], gpu.command[2])
-            gpu.input = 1
+            gpu.input = .Upload
         }
-        6 => { gpu.download = Transfer.new(gpu.command[1], gpu.command[2]) }
-        _ => match op {
-            0xE1 => { gpu.texture_page = c & 0x3FFF }
-            0xE2 => { gpu.texture_window = c & 0xF_FFFF }
-            0xE3 | 0xE4 | 0xE5 => {
-                gpu.area[op - 0xE3] = c & 0xFF_FFFF
+        DOWNLOAD => { gpu.download = Transfer.new(gpu.command[1], gpu.command[2]) }
+        CHANGE_SETTING => match op & 31 {
+            1 => { gpu.texture_page = word & 0x3FFF }
+            2 => { gpu.texture_window = word & 0xF_FFFF }
+            3 | 4 | 5 => {
+                gpu.area[(op & 31) - 3] = word & 0xFF_FFFF
                 gpu.set_area()
             }
-            0xE6 => {
-                gpu.mask_set = (c & 1) << 15
-                gpu.mask_check = (c & 2) != 0
+            6 => {
+                gpu.mask_set = (word & 1) << 15
+                gpu.mask_check = (word & 2) != 0
             }
             _ => {}
         }
+        _ => { if op == FILL { gpu.fill_rectangle() } }
     }
 }
 
-@overflow(wrap)
-priv fn Gpu.upload_word(mut gpu: Gpu, w: u32) {
-    let y = ((gpu.upload.y + gpu.upload.row) & 511) << 10
-    for k in 0..2u32 {
-        let i = y | ((gpu.upload.x + gpu.upload.column) & 1023)
-        if !gpu.mask_check || gpu.vram[i] < 0x8000 { gpu.vram[i] = ((w >> (k * 16)) | gpu.mask_set).to_u16() }
-        gpu.upload.column += 1
-        if gpu.upload.column == gpu.upload.width {
-            gpu.upload.column = 0
-            gpu.upload.row += 1
-            y = ((gpu.upload.y + gpu.upload.row) & 511) << 10
-            if gpu.upload.row == gpu.upload.height {
-                gpu.input = 0
-                return
-            }
+/// Put a pixel into VRAM, the way the mask settings want it. Only for copies: drawing does the same, 16 at a time.
+@inline(always)
+priv fn Gpu.put_pixel(mut gpu: Gpu, at: u32, pixel: u32) {
+    if !gpu.mask_check || gpu.vram[at] < 0x8000 { gpu.vram[at] = (pixel | gpu.mask_set).to_u16() }
+}
+
+/// Two pixels for an upload. After an odd number, the last one doesn't count.
+priv fn Gpu.upload_word(mut gpu: Gpu, word: u32) {
+    for pixel in [word, word >> 16] {
+        gpu.put_pixel(gpu.upload.at(), pixel)
+        gpu.upload.advance(1)
+        if gpu.upload.is_done() {
+            gpu.input = .Command
+            return
         }
     }
 }
@@ -253,292 +319,356 @@ priv fn Gpu.upload_word(mut gpu: Gpu, w: u32) {
 /// Copy up to `n` words from RAM into the current row of an upload, if nothing special is going on.
 /// Returns how many it did.
 @overflow(wrap)
-pub fn Gpu.upload_row(mut gpu: Gpu, ram: [u32; 1048576], a: u32, n: u32) -> u32 {
-    if gpu.input != 1 || gpu.mask_check || gpu.upload.x + gpu.upload.width > 1024 { return 0 }
-    let from = (a >> 2) & 0x7_FFFF
-    let w = std.num.min((gpu.upload.width - gpu.upload.column) / 2, std.num.min(n, BIOS_AT - from))
-    let at = (((gpu.upload.y + gpu.upload.row) & 511) << 10) + gpu.upload.x + gpu.upload.column
+pub fn Gpu.upload_row(mut gpu: Gpu, ram: [u32; 1048576], address: u32, n: u32) -> u32 {
+    if !(gpu.input is .Upload) || gpu.mask_check || gpu.upload.x + gpu.upload.width > 1024 { return 0 }
+    let from = (address >> 2) & 0x7_FFFF
+    let words = std.num.min((gpu.upload.width - gpu.upload.column) / 2, std.num.min(n, BIOS_AT - from))
+    let to = gpu.upload.at()
     let i: u32 = 0
     // 16 pixels at a time, then the rest.
-    while i + 8 <= w {
-        let b: [u8; 32] = [0; 32]
-        std.simd.u32x8.store(std.simd.u32x8.load_slice(ram, (from + i).to_u64()), mut b, 0)
-        std.simd.u16x16.store_slice(std.simd.u16x16.load(b, 0) | splat16(gpu.mask_set), mut gpu.vram, (at + i * 2).to_u64())
+    while i + 8 <= words {
+        let bytes: [u8; 32] = [0; 32]
+        std.simd.u32x8.store(std.simd.u32x8.load_slice(ram, (from + i).to_u64()), mut bytes, 0)
+        let pixels = std.simd.u16x16.load(bytes, 0) | splat16(gpu.mask_set)
+        std.simd.u16x16.store_slice(pixels, mut gpu.vram, (to + i * 2).to_u64())
         i += 8
     }
-    while i < w {
-        let v = ram[(from + i) & 0x7_FFFF]
-        gpu.vram[(at + i * 2) & 0x7_FFFF] = (v | gpu.mask_set).to_u16()
-        gpu.vram[(at + i * 2 + 1) & 0x7_FFFF] = ((v >> 16) | gpu.mask_set).to_u16()
+    while i < words {
+        let word = ram[(from + i) & 0x7_FFFF]
+        gpu.vram[(to + i * 2) & 0x7_FFFF] = (word | gpu.mask_set).to_u16()
+        gpu.vram[(to + i * 2 + 1) & 0x7_FFFF] = ((word >> 16) | gpu.mask_set).to_u16()
         i += 1
     }
-    gpu.upload.column += w * 2
-    if gpu.upload.column == gpu.upload.width {
-        gpu.upload.column = 0
-        gpu.upload.row += 1
-        if gpu.upload.row == gpu.upload.height { gpu.input = 0 }
-    }
-    w
+    gpu.upload.advance(words * 2)
+    if gpu.upload.is_done() { gpu.input = .Command }
+    words
 }
 
+/// Fill a rectangle with one colour, whatever the drawing settings say. Its sides are at multiples of 16 pixels.
 @overflow(wrap)
 priv fn Gpu.fill_rectangle(mut gpu: Gpu) {
-    let c = splat16(rgb15(gpu.command[0]))
-    let x = gpu.command[1] & 0x3F0
-    let y = (gpu.command[1] >> 16) & 511
-    let w = ((gpu.command[2] & 1023) + 15) & ~15
-    let h = (gpu.command[2] >> 16) & 511
-    for j in 0..h {
-        let row = ((y + j) & 511) << 10
-        for i in 0..w / 16 { std.simd.u16x16.store_slice(c, mut gpu.vram, (row | ((x + i * 16) & 1023)).to_u64()) }
-    }
-}
-
-@overflow(wrap)
-priv fn Gpu.copy_rectangle(mut gpu: Gpu) {
-    let w = ((gpu.command[3] - 1) & 1023) + 1
-    let h = (((gpu.command[3] >> 16) - 1) & 511) + 1
-    let (sx, sy) = (gpu.command[1] & 1023, gpu.command[1] >> 16)
-    let (dx, dy) = (gpu.command[2] & 1023, gpu.command[2] >> 16)
-    for j in 0..h {
-        let s = ((sy + j) & 511) << 10
-        let d = ((dy + j) & 511) << 10
-        for i in 0..w {
-            let k = d | ((dx + i) & 1023)
-            if !gpu.mask_check || gpu.vram[k] < 0x8000 { gpu.vram[k] = gpu.vram[s | ((sx + i) & 1023)] | gpu.mask_set.to_u16() }
+    let colour = splat16(rgb15(gpu.command[0]))
+    let (x, y) = (gpu.command[1] & 0x3F0, gpu.command[1] >> 16)
+    let (width, height) = (((gpu.command[2] & 1023) + 15) & ~15, (gpu.command[2] >> 16) & 511)
+    for row in 0..height {
+        for i in 0..width / 16 {
+            std.simd.u16x16.store_slice(colour, mut gpu.vram, pixel_at(x + i * 16, y + row).to_u64())
         }
     }
 }
 
 @overflow(wrap)
+priv fn Gpu.copy_rectangle(mut gpu: Gpu) {
+    let (x, y) = (gpu.command[1] & 0xFFFF, gpu.command[1] >> 16)
+    let to = Transfer.new(gpu.command[2], gpu.command[3])
+    for row in 0..to.height {
+        for column in 0..to.width {
+            let pixel = gpu.vram[pixel_at(x + column, y + row)].to_u32()
+            gpu.put_pixel(pixel_at(to.x + column, to.y + row), pixel)
+        }
+    }
+}
+
+/// From 24-bit to 15-bit colour.
 @inline(always)
 priv fn rgb15(c: u32) -> u32 { ((c >> 3) & 31) | ((c >> 6) & 0x3E0) | ((c >> 9) & 0x7C00) }
 
+// ---- painting, 16 pixels at a time ----
+
 @inline(always)
 priv fn splat16(x: u32) -> simd<u16, 16> { std.simd.u16x16.splat(x.to_u16()) }
+
+/// Numbers 0 to 15.
+@inline(always)
+priv fn lane_numbers() -> simd<u16, 16> {
+    std.simd.u16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+}
+
+/// All ones in the lanes where `b` holds. (Passing on the truth values themselves makes slower code.)
+@inline(always)
+priv fn lanes_where(b: simd<bool, 16>) -> simd<u16, 16> { std.simd.u16x16.select(b, splat16(0xFFFF), splat16(0)) }
 
 /// The smaller of each lane and 31.
 @overflow(wrap)
 @inline(always)
 priv fn top31(x: simd<u16, 16>) -> simd<u16, 16> { x - std.simd.u16x16.sat_sub(x, splat16(31)) }
 
-/// Mix new colours `f` into old ones `b`.
+/// Mix new colours into old ones, in one of the console's four ways: half of both, the sum, the difference, or the old
+/// ones and a quarter of the new ones.
 @overflow(wrap)
 @inline(always)
-priv fn blend(b: simd<u16, 16>, f: simd<u16, 16>, mode: u32) -> simd<u16, 16> {
-    let x = b & splat16(0x7FFF)
-    let y = f & splat16(0x7FFF)
+priv fn blend(old: simd<u16, 16>, new: simd<u16, 16>, mode: u32) -> simd<u16, 16> {
+    let x = old & splat16(0x7FFF)
+    let y = new & splat16(0x7FFF)
     if mode == 0 { return ((x + y) - ((x ^ y) & splat16(0x421))) >> 1 }
     if mode == 3 { y = (y >> 2) & splat16(0x1CE7) }
     let k = splat16(31)
-    let (r, g, z) = (x & k, (x >> 5) & k, x >> 10)
-    let (s, h, q) = (y & k, (y >> 5) & k, y >> 10)
+    let (red, green, blue) = (x & k, (x >> 5) & k, x >> 10)
+    let (new_red, new_green, new_blue) = (y & k, (y >> 5) & k, y >> 10)
     if mode == 2 {
-        r = std.simd.u16x16.sat_sub(r, s)
-        g = std.simd.u16x16.sat_sub(g, h)
-        z = std.simd.u16x16.sat_sub(z, q)
+        red = std.simd.u16x16.sat_sub(red, new_red)
+        green = std.simd.u16x16.sat_sub(green, new_green)
+        blue = std.simd.u16x16.sat_sub(blue, new_blue)
     } else {
-        r = top31(r + s)
-        g = top31(g + h)
-        z = top31(z + q)
+        red = top31(red + new_red)
+        green = top31(green + new_green)
+        blue = top31(blue + new_blue)
     }
-    r | (g << 5) | (z << 10)
+    red | (green << 5) | (blue << 10)
 }
 
-/// How to paint the pixels of one shape.
+/// The colours that a texture can have.
+@derive(Copy)
+priv enum Texture { Absent, Colours16, Colours256, Direct }
+
+/// How to paint the pixels of one shape. What changes from pixel to pixel travels in one vector, in 16.16: the place in
+/// the texture, u and v, and then red, green and blue.
 priv struct Paint {
-    /// Texture depth: 0 none, 1 to 3 for 4, 8 and 15 bits.
-    tex: u32, shade: bool, semi: bool, mchk: bool, mode: u32,
-    /// Where in VRAM the texture page and the palette start, and the texture window.
-    page: u32, col: u32, clut: u32, keep: u64, put: u64,
-    /// Steps per pixel, in 16.16: u and v, and then all of u, v, red, green and blue.
-    duv: u64, step: simd<i32, 8>,
-    flat: simd<u16, 16>, mset: simd<u16, 16>
-    /// The colour steps of 16 pixels, in 8.8.
+    texture: Texture
+    /// With colours that change, or that texels are multiplied with.
+    shaded: bool
+    transparent: bool
+    blend_mode: u32
+    mask_check: bool
+    mask_set: simd<u16, 16>
+    /// Where the texture page starts in VRAM, its column for textures that go on at the other side, and the palette.
+    page: u32
+    column: u32
+    palette: u32
+    /// The texture window: the bits of u and v that count, and those that are set instead.
+    window_keep: u64
+    window_set: u64
+    /// Steps per pixel: u and v, then all values.
+    uv_step: u64
+    step: simd<i32, 8>
+    /// The steps of the three colours for 16 pixels, in 8.8.
     ramp: [simd<u16, 16>; 3]
-}
-
-/// Numbers 0 to 15.
-@inline(always)
-priv fn count() -> simd<u16, 16> { std.simd.u16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) }
-
-/// All ones in the lanes where `b` holds. (Passing on the truth values themselves makes slower code.)
-@inline(always)
-priv fn mask(b: simd<bool, 16>) -> simd<u16, 16> { std.simd.u16x16.select(b, splat16(0xFFFF), splat16(0)) }
-
-/// Look up a row of texels; one copy of this for each depth.
-@overflow(wrap)
-@inline(always)
-priv fn Gpu.fetch_texels(mut gpu: Gpu, w: Paint, n: u32, uv0: u64, tex: u32) {
-    let uv = uv0
-    let (page, col, clut, keep, put, step) = (w.page, w.col, w.clut, w.keep, w.put, w.duv)
-    for i in 0..std.num.min(n, 1024) {
-        // Only the texel's u (from bit 16) and v (from bit 48) survive the mask, so each needs one shift.
-        let t = (uv & keep) | put
-        let u = (t >> 16).to_u32()
-        let line = page + (t >> 38).to_u32()
-        uv += step
-        gpu.texels[i] = if tex == 1 {
-            let x = gpu.vram[(line + (u >> 2)) & 0x7_FFFF].to_u32()
-            // A palette starts at a multiple of 16.
-            gpu.vram[(clut & 0x7_FFF0) | ((x >> ((u & 3) * 4)) & 15)]
-        } else if tex == 2 {
-            let x = gpu.vram[(line + ((col + (u >> 1)) & 1023)) & 0x7_FFFF].to_u32()
-            gpu.vram[(clut + ((x >> ((u & 1) * 8)) & 255)) & 0x7_FFFF]
-        } else { gpu.vram[(line + ((col + u) & 1023)) & 0x7_FFFF] }
-    }
-}
-
-/// Paint `n` pixels from `di`, 16 at a time. `at0` is u, v, red, green and blue at the first one, in 16.16.
-@overflow(wrap)
-@inline(never)
-priv fn Gpu.draw_row(mut gpu: Gpu, w: Paint, di: u32, n: u32, at0: simd<i32, 8>) {
-    let uv0 = pair(at0)
-    if w.tex == 1 { gpu.fetch_texels(w, n, uv0, 1) }
-    if w.tex == 2 { gpu.fetch_texels(w, n, uv0, 2) }
-    if w.tex == 3 { gpu.fetch_texels(w, n, uv0, 3) }
-    let k = splat16(31)
-    let v = at0
-    let i: u32 = 0
-    while i < n {
-        let at = ((di + i) & 0x7_FFFF).to_u64()
-        let old = std.simd.u16x16.load_slice(gpu.vram, at)
-        let show = mask(count() < splat16(std.num.min(n - i, 16)))
-        let c = w.flat
-        if w.tex != 0 {
-            c = std.simd.u16x16.load_slice(gpu.texels, (i & 1023).to_u64())
-            show = show & ~mask(c == splat16(0))
-        }
-        let high = c & splat16(0x8000)
-        if w.shade {
-            let x = tint_row(v, 2) + w.ramp[0]
-            let y = tint_row(v, 3) + w.ramp[1]
-            let z = tint_row(v, 4) + w.ramp[2]
-            if w.tex != 0 {
-                x = top31(((c & k) * (x >> 8)) >> 7)
-                y = top31((((c >> 5) & k) * (y >> 8)) >> 7)
-                z = top31((((c >> 10) & k) * (z >> 8)) >> 7)
-            } else {
-                x = x >> 11
-                y = y >> 11
-                z = z >> 11
-            }
-            c = x | (y << 5) | (z << 10) | high
-            v = v + (w.step << 4)
-        }
-        if w.semi {
-            let mixed = blend(old, c, w.mode)
-            c = if w.tex != 0 { std.simd.u16x16.select(high != splat16(0), mixed | high, c) } else { mixed }
-        }
-        if w.mchk { show = show & ~mask(old >= splat16(0x8000)) }
-        std.simd.u16x16.store_slice(((c | w.mset) & show) | (old & ~show), mut gpu.vram, at)
-        i += 16
-    }
-}
-
-/// Everything that depends only on the command and the drawing settings. `c` is the first colour.
-@overflow(wrap)
-priv fn Gpu.paint(gpu: Gpu, op: u32, clut: u32, c: u32) -> Paint {
-    let mu = (gpu.texture_window & 31) << 3
-    let mv = ((gpu.texture_window >> 5) & 31) << 3
-    let tex: u32 = if (op & 4) != 0 { std.num.min((gpu.texture_page >> 7) & 3, 2) + 1 } else { 0 }
-    Paint {
-        tex, semi: (op & 2) != 0, mchk: gpu.mask_check, mode: (gpu.texture_page >> 5) & 3
-        shade: if tex != 0 { (op & 1) == 0 && ((op & 0x30) == 0x30 || (c & 0xFF_FFFF) != 0x80_8080) } else { (op & 0x30) == 0x30 }
-        // Only 8-bit and direct colour textures can reach past the right edge; those add the column on their own.
-        page: (if tex == 1 { (gpu.texture_page & 15) << 6 } else { 0 }) | ((gpu.texture_page & 16) << 14), col: (gpu.texture_page & 15) << 6, clut: ((clut & 0x3F) << 4) | (((clut >> 6) & 511) << 10)
-        keep: ((255 & ~mu).to_u64() << 16) | ((255 & ~mv).to_u64() << 48)
-        put: ((((gpu.texture_window >> 10) & 31) << 3 & mu).to_u64() << 16) | ((((gpu.texture_window >> 15) & 31) << 3 & mv).to_u64() << 48)
-        duv: 0, step: splat32(0), flat: splat16(rgb15(c)), mset: splat16(gpu.mask_set), ramp: [splat16(0), splat16(0), splat16(0)]
-    }
-}
-
-@overflow(wrap)
-priv fn Gpu.draw_polygon(mut gpu: Gpu, op: u32) {
-    let n: u32 = if (op & 8) != 0 { 4 } else { 3 }
-    let tex = (op & 4) != 0
-    let i: u32 = 0
-    for k in 0..n {
-        if k == 0 || (op & 16) != 0 {
-            gpu.vertices[k].colour = gpu.command[i & 15]
-            i += 1
-        } else { gpu.vertices[k].colour = gpu.vertices[0].colour }
-        let p = gpu.command[i & 15]
-        i += 1
-        gpu.vertices[k].x = ((p << 21).to_i32() >> 21) + gpu.offset_x
-        gpu.vertices[k].y = ((p << 5).to_i32() >> 21) + gpu.offset_y
-        if tex {
-            gpu.vertices[k].texture = gpu.command[i & 15]
-            i += 1
-        }
-    }
-    if tex { gpu.texture_page = (gpu.texture_page & ~0x9FF) | ((gpu.vertices[1].texture >> 16) & 0x9FF) }
-    let w = gpu.paint(op, gpu.vertices[0].texture >> 16, gpu.vertices[0].colour)
-    gpu.draw_triangle(mut w, 0, 1, 2)
-    if n == 4 { gpu.draw_triangle(mut w, 1, 2, 3) }
-}
-
-/// u, v, red, green and blue of a corner.
-@inline(always)
-priv fn Gpu.corner(gpu: Gpu, p: u32) -> simd<i32, 8> {
-    let (t, c) = (gpu.vertices[p & 3].texture.to_i32(), gpu.vertices[p & 3].colour.to_i32())
-    std.simd.i32x8.from_array([t, t >> 8, c, c >> 8, c >> 16, 0, 0, 0]) & splat32(255)
+    /// Without shades or a texture.
+    colour: simd<u16, 16>
 }
 
 /// u and v in one number.
 @inline(always)
-priv fn pair(v: simd<i32, 8>) -> u64 { std.simd.i32x8.lane(v, 0).to_u32().to_u64() | (std.simd.i32x8.lane(v, 1).to_u32().to_u64() << 32) }
+priv fn pack_uv(values: simd<i32, 8>) -> u64 {
+    std.simd.i32x8.lane(values, 0).to_u32().to_u64() | (std.simd.i32x8.lane(values, 1).to_u32().to_u64() << 32)
+}
 
-/// One of the values as 8.8, for all pixels.
+/// One of the colours as 8.8, for all pixels.
 @inline(always)
-priv fn tint_row(v: simd<i32, 8>, i: u64) -> simd<u16, 16> { splat16((std.simd.i32x8.lane(v, i) >> 8).to_u32() & 0xFFFF) }
+priv fn splat_colour(values: simd<i32, 8>, i: u64) -> simd<u16, 16> {
+    splat16((std.simd.i32x8.lane(values, i) >> 8).to_u32() & 0xFFFF)
+}
+
+/// Everything that depends only on the command and the drawing settings. `colour` is the first one.
+@overflow(wrap)
+priv fn Gpu.paint(gpu: Gpu, op: u32, shaded: bool, palette: u32, colour: u32) -> Paint {
+    let textured = (op & TEXTURED) != 0
+    let texture: Texture = if !textured { .Absent } else {
+        match (gpu.texture_page >> 7) & 3 {
+            0 => .Colours16
+            1 => .Colours256
+            _ => .Direct
+        }
+    }
+    // Texels are multiplied with the colours, unless that can't change them.
+    let tinted = (op & RAW) == 0 && (shaded || (colour & 0xFF_FFFF) != 0x80_8080)
+    let column = (gpu.texture_page & 15) << 6
+    // The texture window's settings are in units of 8 texels.
+    let mask_u = (gpu.texture_window & 31) << 3
+    let mask_v = ((gpu.texture_window >> 5) & 31) << 3
+    let set_u = (((gpu.texture_window >> 10) & 31) << 3) & mask_u
+    let set_v = (((gpu.texture_window >> 15) & 31) << 3) & mask_v
+    Paint {
+        texture
+        shaded: if textured { tinted } else { shaded }
+        transparent: (op & TRANSPARENT) != 0
+        blend_mode: (gpu.texture_page >> 5) & 3
+        mask_check: gpu.mask_check
+        mask_set: splat16(gpu.mask_set)
+        // Only the last two kinds can reach past the right edge. They add the column on their own.
+        page: ((gpu.texture_page & 16) << 14) | (if texture is .Colours16 { column } else { 0 })
+        column
+        palette: ((palette & 0x3F) << 4) | (((palette >> 6) & 511) << 10)
+        window_keep: ((255 & ~mask_u).to_u64() << 16) | ((255 & ~mask_v).to_u64() << 48)
+        window_set: (set_u.to_u64() << 16) | (set_v.to_u64() << 48)
+        uv_step: 0
+        step: splat32(0)
+        ramp: [splat16(0), splat16(0), splat16(0)]
+        colour: splat16(rgb15(colour))
+    }
+}
+
+/// Look up a row of texels. `texture` is the one in `paint`, but known in advance: one copy of this for each.
+@overflow(wrap)
+@inline(always)
+priv fn Gpu.fetch_texels(mut gpu: Gpu, paint: Paint, n: u32, start: u64, texture: Texture) {
+    let uv = start
+    let (page, column, palette, step) = (paint.page, paint.column, paint.palette, paint.uv_step)
+    let (keep, set) = (paint.window_keep, paint.window_set)
+    for i in 0..std.num.min(n, 1024) {
+        // Only the texel's u (from bit 16) and v (from bit 48) survive the mask, so each needs one shift.
+        let t = (uv & keep) | set
+        let u = (t >> 16).to_u32()
+        let line = page + (t >> 38).to_u32()
+        uv += step
+        gpu.texels[i] = match texture {
+            .Colours16 => {
+                let four = gpu.vram[(line + (u >> 2)) & 0x7_FFFF].to_u32()
+                // A palette starts at a multiple of 16.
+                gpu.vram[(palette & 0x7_FFF0) | ((four >> ((u & 3) * 4)) & 15)]
+            }
+            .Colours256 => {
+                let two = gpu.vram[(line + ((column + (u >> 1)) & 1023)) & 0x7_FFFF].to_u32()
+                gpu.vram[(palette + ((two >> ((u & 1) * 8)) & 255)) & 0x7_FFFF]
+            }
+            .Absent | .Direct => gpu.vram[(line + ((column + u) & 1023)) & 0x7_FFFF]
+        }
+    }
+}
+
+/// Paint `n` pixels from `to` in VRAM. `start` has the values at the first one.
+@overflow(wrap)
+@inline(never)
+priv fn Gpu.draw_row(mut gpu: Gpu, paint: Paint, to: u32, n: u32, start: simd<i32, 8>) {
+    let textured = !(paint.texture is .Absent)
+    match paint.texture {
+        .Absent => {}
+        .Colours16 => gpu.fetch_texels(paint, n, pack_uv(start), .Colours16)
+        .Colours256 => gpu.fetch_texels(paint, n, pack_uv(start), .Colours256)
+        .Direct => gpu.fetch_texels(paint, n, pack_uv(start), .Direct)
+    }
+    let k = splat16(31)
+    let values = start
+    let i: u32 = 0
+    while i < n {
+        let at = ((to + i) & 0x7_FFFF).to_u64()
+        let old = std.simd.u16x16.load_slice(gpu.vram, at)
+        let show = lanes_where(lane_numbers() < splat16(std.num.min(n - i, 16)))
+        let new = paint.colour
+        if textured {
+            new = std.simd.u16x16.load_slice(gpu.texels, (i & 1023).to_u64())
+            show = show & ~lanes_where(new == splat16(0))
+        }
+        let high = new & splat16(0x8000)
+        if paint.shaded {
+            let red = splat_colour(values, 2) + paint.ramp[0]
+            let green = splat_colour(values, 3) + paint.ramp[1]
+            let blue = splat_colour(values, 4) + paint.ramp[2]
+            if textured {
+                red = top31(((new & k) * (red >> 8)) >> 7)
+                green = top31((((new >> 5) & k) * (green >> 8)) >> 7)
+                blue = top31((((new >> 10) & k) * (blue >> 8)) >> 7)
+            } else {
+                red = red >> 11
+                green = green >> 11
+                blue = blue >> 11
+            }
+            new = red | (green << 5) | (blue << 10) | high
+            values = values + (paint.step << 4)
+        }
+        if paint.transparent {
+            // Of a texture, only the texels with the highest bit.
+            let mixed = blend(old, new, paint.blend_mode)
+            new = if textured { std.simd.u16x16.select(high != splat16(0), mixed | high, new) } else { mixed }
+        }
+        if paint.mask_check { show = show & ~lanes_where(old >= splat16(0x8000)) }
+        std.simd.u16x16.store_slice(((new | paint.mask_set) & show) | (old & ~show), mut gpu.vram, at)
+        i += 16
+    }
+}
+
+// ---- shapes ----
+
+/// A position in a command, with the drawing offset.
+@overflow(wrap)
+priv fn Gpu.position(gpu: Gpu, word: u32) -> (i32, i32) {
+    (((word << 21).to_i32() >> 21) + gpu.offset_x, ((word << 5).to_i32() >> 21) + gpu.offset_y)
+}
 
 @overflow(wrap)
-priv fn Gpu.draw_triangle(mut gpu: Gpu, mut w: Paint, p0: u32, q0: u32, s0: u32) {
-    // Sort the corners from top to bottom.
-    let (p, q, s) = (p0, q0, s0)
-    if gpu.vertices[q & 3].y < gpu.vertices[p & 3].y { std.mem.swap(mut p, mut q) }
-    if gpu.vertices[s & 3].y < gpu.vertices[p & 3].y { std.mem.swap(mut p, mut s) }
-    if gpu.vertices[s & 3].y < gpu.vertices[q & 3].y { std.mem.swap(mut q, mut s) }
-    let (x0, y0) = (gpu.vertices[p & 3].x, gpu.vertices[p & 3].y)
-    let (x1, y1) = (gpu.vertices[q & 3].x - x0, gpu.vertices[q & 3].y - y0)
-    let (x2, y2) = (gpu.vertices[s & 3].x - x0, gpu.vertices[s & 3].y - y0)
+priv fn Gpu.draw_polygon(mut gpu: Gpu, op: u32) {
+    let corners: u32 = if (op & FOUR_CORNERS) != 0 { 4 } else { 3 }
+    let shaded = (op & SHADED) != 0
+    let textured = (op & TEXTURED) != 0
+    // Each corner has a colour, a position and a place in the texture, but some commands leave out some of that.
+    let i: u32 = 0
+    for k in 0..corners {
+        if k == 0 || shaded {
+            gpu.vertices[k].colour = gpu.command[i & 15]
+            i += 1
+        } else { gpu.vertices[k].colour = gpu.vertices[0].colour }
+        let (x, y) = gpu.position(gpu.command[i & 15])
+        gpu.vertices[k].x = x
+        gpu.vertices[k].y = y
+        i += 1
+        if textured {
+            gpu.vertices[k].texture = gpu.command[i & 15]
+            i += 1
+        }
+    }
+    if textured { gpu.texture_page = (gpu.texture_page & ~0x9FF) | ((gpu.vertices[1].texture >> 16) & 0x9FF) }
+    let paint = gpu.paint(op, shaded, gpu.vertices[0].texture >> 16, gpu.vertices[0].colour)
+    gpu.draw_triangle(mut paint, 0, 1, 2)
+    if corners == 4 { gpu.draw_triangle(mut paint, 1, 2, 3) }
+}
+
+/// The values at a corner, but as whole numbers.
+@inline(always)
+priv fn Gpu.corner(gpu: Gpu, i: u32) -> simd<i32, 8> {
+    let (uv, colour) = (gpu.vertices[i & 3].texture.to_i32(), gpu.vertices[i & 3].colour.to_i32())
+    std.simd.i32x8.from_array([uv, uv >> 8, colour, colour >> 8, colour >> 16, 0, 0, 0]) & splat32(255)
+}
+
+/// Draw the triangle between three of the `vertices`.
+@overflow(wrap)
+priv fn Gpu.draw_triangle(mut gpu: Gpu, mut paint: Paint, i: u32, j: u32, k: u32) {
+    let (top, middle, bottom) = (i, j, k)
+    if gpu.vertices[middle & 3].y < gpu.vertices[top & 3].y { std.mem.swap(mut top, mut middle) }
+    if gpu.vertices[bottom & 3].y < gpu.vertices[top & 3].y { std.mem.swap(mut top, mut bottom) }
+    if gpu.vertices[bottom & 3].y < gpu.vertices[middle & 3].y { std.mem.swap(mut middle, mut bottom) }
+    // The middle and the bottom corner are measured from the top one.
+    let (x0, y0) = (gpu.vertices[top & 3].x, gpu.vertices[top & 3].y)
+    let (x1, y1) = (gpu.vertices[middle & 3].x - x0, gpu.vertices[middle & 3].y - y0)
+    let (x2, y2) = (gpu.vertices[bottom & 3].x - x0, gpu.vertices[bottom & 3].y - y0)
     let area = x1 * y2 - x2 * y1
-    let le = std.num.min(0, std.num.min(x1, x2))
-    let ri = std.num.max(0, std.num.max(x1, x2))
-    if area == 0 || y2 > 511 || ri - le > 1023 || x0 + ri <= gpu.clip_left || x0 + le >= gpu.clip_right { return }
-    // How much each value changes per pixel right and per line down, in 16.16.
-    let per = std.simd.f32x8.splat(65536.0 / area.to_f32())
-    let a = gpu.corner(p)
-    let (b, c) = (gpu.corner(q) - a, gpu.corner(s) - a)
-    let gx = std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(b * splat32(y2) - c * splat32(y1)) * per)
-    let gy = std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(c * splat32(x1) - b * splat32(x2)) * per)
-    w.duv = pair(gx)
-    w.step = gx
-    if w.shade { for i in 0..3u32 { w.ramp[i] = count() * tint_row(gx, i.to_u64() + 2) } }
+    let left = std.num.min(0, std.num.min(x1, x2))
+    let right = std.num.max(0, std.num.max(x1, x2))
+    if area == 0 || y2 > 511 || right - left > 1023 { return }
+    if x0 + right <= gpu.clip_left || x0 + left >= gpu.clip_right { return }
+    // How much each value changes per pixel right and per line down.
+    let scale = std.simd.f32x8.splat(65536.0 / area.to_f32())
+    let a = gpu.corner(top)
+    let (b, c) = (gpu.corner(middle) - a, gpu.corner(bottom) - a)
+    let per_pixel = std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(b * splat32(y2) - c * splat32(y1)) * scale)
+    let per_line = std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(c * splat32(x1) - b * splat32(x2)) * scale)
+    paint.uv_step = pack_uv(per_pixel)
+    paint.step = per_pixel
+    if paint.shaded { for n in 0..3u32 { paint.ramp[n] = lane_numbers() * splat_colour(per_pixel, n.to_u64() + 2) } }
     // Two halves, above and below the middle corner. Edges are 32.32, always walked from their upper end, so that
     // neighbours agree about the pixels between them.
     let long = slope(x2, y2)
     let y = std.num.max(gpu.clip_top - y0, 0)
-    let left = (a << 16) + splat32(0x8000) + gy * splat32(y)
+    let values = (a << 16) + splat32(0x8000) + per_line * splat32(y)
     for half in 0..2u32 {
-        let (ex, ey): (i32, i32) = if half == 0 { (0, 0) } else { (x1, y1) }
-        let end = std.num.min(if half == 0 { y1 } else { y2 }, gpu.clip_bottom - y0)
+        let (edge_x, edge_y): (i32, i32) = if half == 0 { (0, 0) } else { (x1, y1) }
         let short = if half == 0 { slope(x1, y1) } else { slope(x2 - x1, y2 - y1) }
+        let end = std.num.min(if half == 0 { y1 } else { y2 }, gpu.clip_bottom - y0)
         while y < end {
             let e = edge(x0, long, y)
-            let f = edge(x0 + ex, short, y - ey)
-            let xa = std.num.max(std.num.min(e, f), gpu.clip_left)
-            let xb = std.num.min(std.num.max(e, f), gpu.clip_right)
-            if xa < xb {
-                gpu.draw_row(w, ((y0 + y).to_u32() << 10) + xa.to_u32(), (xb - xa).to_u32(), left + gx * splat32(xa - x0))
+            let f = edge(x0 + edge_x, short, y - edge_y)
+            let from = std.num.max(std.num.min(e, f), gpu.clip_left)
+            let to = std.num.min(std.num.max(e, f), gpu.clip_right)
+            if from < to {
+                let at = ((y0 + y).to_u32() << 10) + from.to_u32()
+                gpu.draw_row(paint, at, (to - from).to_u32(), values + per_pixel * splat32(from - x0))
             }
-            left = left + gy
+            values = values + per_line
             y += 1
         }
     }
 }
 
+/// How far an edge goes to the right for each line, in 32.32.
 @overflow(wrap)
 @inline(always)
 priv fn slope(x: i32, y: i32) -> i64 { if y == 0 { 0 } else { (x.to_f64() / y.to_f64() * 4294967296.0).to_i64() } }
@@ -546,88 +676,96 @@ priv fn slope(x: i32, y: i32) -> i64 { if y == 0 { 0 } else { (x.to_f64() / y.to
 /// The first pixel at or right of an edge that started at `x`, `y` lines ago.
 @overflow(wrap)
 @inline(always)
-priv fn edge(x: i32, k: i64, y: i32) -> i32 { x + ((k * y.to_i64() + 0xFFFF_F800) >> 32).to_i32() }
+priv fn edge(x: i32, slope: i64, y: i32) -> i32 { x + ((slope * y.to_i64() + 0xFFFF_F800) >> 32).to_i32() }
 
 @overflow(wrap)
 priv fn Gpu.draw_sprite(mut gpu: Gpu, op: u32) {
-    let c = gpu.command[0]
-    let tex = (op & 4) != 0
-    let x = ((gpu.command[1] << 21).to_i32() >> 21) + gpu.offset_x
-    let y = ((gpu.command[1] << 5).to_i32() >> 21) + gpu.offset_y
-    let size = gpu.command[if tex { 3u32 } else { 2 }]
-    let (sw, sh): (i32, i32) = match (op >> 3) & 3 {
+    let textured = (op & TEXTURED) != 0
+    let colour = gpu.command[0]
+    let (x, y) = gpu.position(gpu.command[1])
+    let texture = gpu.command[2]
+    let size = gpu.command[if textured { 3u32 } else { 2 }]
+    let (width, height): (i32, i32) = match (op >> 3) & 3 {
         0 => ((size & 1023).to_i32(), ((size >> 16) & 511).to_i32())
         1 => (1, 1)
         2 => (8, 8)
         _ => (16, 16)
     }
-    let w = gpu.paint(op & ~0x10, gpu.command[2] >> 16, c)
-    // Bits 12 and 13 of the texture page mirror sprites.
-    let du: i32 = if (gpu.texture_page & 0x1000) != 0 { -1 } else { 1 }
-    let dv: i32 = if (gpu.texture_page & 0x2000) != 0 { -1 } else { 1 }
-    w.duv = (du << 16).to_u32().to_u64()
-    let xa = std.num.max(x, gpu.clip_left)
-    let xb = std.num.min(x + sw, gpu.clip_right)
-    if xa >= xb { return }
-    // A mirrored one starts at an odd texel.
-    let u = (((gpu.command[2] & 255) | ((gpu.texture_page >> 12) & 1)).to_i32() + (xa - x) * du) << 16
-    let (r, g, b) = ((c << 16).to_i32() & 0xFF_0000, (c << 8).to_i32() & 0xFF_0000, c.to_i32() & 0xFF_0000)
-    for j in std.num.max(y, gpu.clip_top)..std.num.min(y + sh, gpu.clip_bottom) {
-        let v = ((gpu.command[2] >> 8) & 255).to_i32() + (j - y) * dv
-        gpu.draw_row(w, (j.to_u32() << 10) | xa.to_u32(), (xb - xa).to_u32(), std.simd.i32x8.from_array([u, v << 16, r, g, b, 0, 0, 0]))
+    let from = std.num.max(x, gpu.clip_left)
+    let to = std.num.min(x + width, gpu.clip_right)
+    if from >= to { return }
+    // Two bits of the texture page mirror sprites. The first one makes them start at an odd texel, too.
+    let mirrored = (gpu.texture_page >> 12) & 1
+    let u_step: i32 = if mirrored != 0 { -1 } else { 1 }
+    let v_step: i32 = if (gpu.texture_page & 0x2000) != 0 { -1 } else { 1 }
+    let u = ((texture & 255) | mirrored).to_i32() + (from - x) * u_step
+    let paint = gpu.paint(op, false, texture >> 16, colour)
+    paint.uv_step = (u_step << 16).to_u32().to_u64()
+    let (red, green, blue) = ((colour & 255).to_i32(), ((colour >> 8) & 255).to_i32(), ((colour >> 16) & 255).to_i32())
+    for line in std.num.max(y, gpu.clip_top)..std.num.min(y + height, gpu.clip_bottom) {
+        let v = ((texture >> 8) & 255).to_i32() + (line - y) * v_step
+        let values = std.simd.i32x8.from_array([u, v, red, green, blue, 0, 0, 0]) << 16
+        gpu.draw_row(paint, (line.to_u32() << 10) | from.to_u32(), (to - from).to_u32(), values)
     }
 }
 
-/// The words of a polyline after its first segment.
+priv fn Gpu.start_line(mut gpu: Gpu, op: u32) {
+    let shaded = (op & SHADED) != 0
+    let end = gpu.command[if shaded { 3u32 } else { 2 }]
+    gpu.vertices[0].colour = gpu.command[0]
+    gpu.vertices[1].colour = gpu.command[if shaded { 2u32 } else { 0 }]
+    gpu.draw_line(gpu.command[1], end)
+    gpu.command[1] = end
+    if (op & GOES_ON) != 0 { gpu.input = .Polyline }
+}
+
+/// The next word of a polyline: a colour if it's shaded, then a position, and in the end a special word.
 @overflow(wrap)
-priv fn Gpu.continue_polyline(mut gpu: Gpu, w: u32) {
-    if (w & 0xF000_F000) == 0x5000_5000 {
-        gpu.input = 0
-        gpu.command_len = 0
+priv fn Gpu.continue_polyline(mut gpu: Gpu, word: u32) {
+    if (word & 0xF000_F000) == 0x5000_5000 {
+        gpu.drop_command()
         return
     }
-    let op = gpu.command[0] >> 24
-    if (op & 16) != 0 && gpu.command_len == 0 {
+    if ((gpu.command[0] >> 24) & SHADED) != 0 && gpu.command_len == 0 {
         gpu.vertices[0].colour = gpu.vertices[1].colour
-        gpu.vertices[1].colour = w
+        gpu.vertices[1].colour = word
         gpu.command_len = 1
         return
     }
     gpu.command_len = 0
-    gpu.draw_line(gpu.command[1], w, (op & 2) != 0)
-    gpu.command[1] = w
+    gpu.draw_line(gpu.command[1], word)
+    gpu.command[1] = word
 }
 
+/// Draw a line between two positions, in the colours of the first two `vertices`.
 @overflow(wrap)
-priv fn Gpu.draw_line(mut gpu: Gpu, a: u32, b: u32, semi: bool) {
-    let x0 = ((a << 21).to_i32() >> 21) + gpu.offset_x
-    let y0 = ((a << 5).to_i32() >> 21) + gpu.offset_y
-    let dx = ((b << 21).to_i32() >> 21) + gpu.offset_x - x0
-    let dy = ((b << 5).to_i32() >> 21) + gpu.offset_y - y0
-    let n = std.num.max(if dx < 0 { -dx } else { dx }, if dy < 0 { -dy } else { dy })
-    if n > 1023 { return }
-    let d = std.num.max(n, 1)
-    let (ca, cb) = (gpu.vertices[0].colour, gpu.vertices[1].colour)
-    let w = gpu.paint(if semi { 0x42 } else { 0x40 }, 0, ca)
-    for i in 0..=n {
+priv fn Gpu.draw_line(mut gpu: Gpu, from: u32, to: u32) {
+    let (x0, y0) = gpu.position(from)
+    let (x1, y1) = gpu.position(to)
+    let (dx, dy) = (x1 - x0, y1 - y0)
+    let steps = std.num.max(dx.abs(), dy.abs())
+    if steps > 1023 { return }
+    let d = std.num.max(steps, 1)
+    let (first, last) = (gpu.vertices[0].colour, gpu.vertices[1].colour)
+    let paint = gpu.paint((gpu.command[0] >> 24) & TRANSPARENT, false, 0, first)
+    for i in 0..=steps {
+        // Rounded to the nearest pixel.
         let x = x0 + (dx * i * 2 + (if dx < 0 { -d } else { d })) / (d * 2)
         let y = y0 + (dy * i * 2 + (if dy < 0 { -d } else { d })) / (d * 2)
-        if x >= gpu.clip_left && x < gpu.clip_right && y >= gpu.clip_top && y < gpu.clip_bottom {
-            if ca != cb {
-                let mix: u32 = 0
-                for k in 0..3u32 {
-                    let p = ((ca >> (k * 8)) & 255).to_i32()
-                    let q = ((cb >> (k * 8)) & 255).to_i32()
-                    mix |= (p + (q - p) * i / d).to_u32() << (k * 8)
-                }
-                w.flat = splat16(rgb15(mix))
+        if x < gpu.clip_left || x >= gpu.clip_right || y < gpu.clip_top || y >= gpu.clip_bottom { continue }
+        if first != last {
+            let mix: u32 = 0
+            for shift in [0u32, 8, 16] {
+                let (p, q) = (((first >> shift) & 255).to_i32(), ((last >> shift) & 255).to_i32())
+                mix |= (p + (q - p) * i / d).to_u32() << shift
             }
-            gpu.draw_row(w, (y.to_u32() << 10) | x.to_u32(), 1, splat32(0))
+            paint.colour = splat16(rgb15(mix))
         }
+        gpu.draw_row(paint, (y.to_u32() << 10) | x.to_u32(), 1, splat32(0))
     }
 }
 
-/// The part of VRAM on screen. `start` is its first halfword.
+/// The part of VRAM on screen, and where it starts.
 @derive(Copy)
 pub struct Screen {
     pub start: u32
@@ -645,8 +783,10 @@ pub fn Gpu.screen(gpu: Gpu) -> Screen {
             _ => 640
         }
     }
-    let height = std.num.clamp(((gpu.display_lines >> 10) & 1023).to_i32() - (gpu.display_lines & 1023).to_i32(), 16, 256).to_u32()
-    if (gpu.display_mode & 0x24) == 0x24 { height *= 2 }
-    let y = (gpu.display_start >> 10) & 511
-    Screen { start: gpu.display_start & 0x7_FFFF, width, height: std.num.min(height, 512 - y) }
+    let lines = ((gpu.display_lines >> 10) & 1023).to_i32() - (gpu.display_lines & 1023).to_i32()
+    let height = std.num.clamp(lines, 16, 256).to_u32()
+    // Twice as many need both halves of an interlaced picture.
+    if gpu.is_interlaced() && (gpu.display_mode & 4) != 0 { height *= 2 }
+    let y = gpu.display_start >> 10
+    Screen { start: gpu.display_start, width, height: std.num.min(height, 512 - y) }
 }

@@ -94,7 +94,7 @@ pub fn Machine.reset(mut m: Machine) {
     for i in 0..16u32 { m.events[i] = NEVER }
     m.events[EVENT_LINE] = 16 * 2153
     m.gpu.display_off = true
-    m.gpu.display_lines = 0x4_0010
+    m.gpu.display_lines = DEFAULT_LINES
     m.spu.noise = 1
     m.sio.buttons = 0xFFFF
     m.sio.received = 0xFF
@@ -153,7 +153,7 @@ priv fn fire(mut m: Machine, event: u32, t: u64) needs { Sys } {
 }
 
 /// Cycles for a scanline.
-pub fn Machine.line_cycles(m: Machine) -> u32 { if (m.gpu.display_mode & 8) != 0 { 2168 } else { 2153 } }
+pub fn Machine.line_cycles(m: Machine) -> u32 { if m.gpu.is_pal() { 2168 } else { 2153 } }
 
 /// The scanline at time `t`.
 @overflow(wrap)
@@ -174,7 +174,7 @@ pub fn Machine.plan_line(mut m: Machine, n: u32) {
 @overflow(wrap)
 pub fn Machine.look_at_gpu(mut m: Machine) -> u32 {
     let line = m.line_at(m.clock)
-    if (m.gpu.display_mode & 0x20) == 0 { m.plan_line(line + 1) }
+    if !m.gpu.is_interlaced() { m.plan_line(line + 1) }
     let same = true
     for i in 0..32u32 { same = same && m.cpu.r[i] == m.seen[i] }
     if same {
@@ -192,7 +192,7 @@ pub fn Machine.look_at_gpu(mut m: Machine) -> u32 {
 /// Nothing else needs to know about a scanline; who asks for the current one gets it from the time.
 @overflow(wrap)
 priv fn reach_line(mut m: Machine, t: u64) {
-    let (picture, all): (u32, u32) = if (m.gpu.display_mode & 8) != 0 { (256, 314) } else { (240, 263) }
+    let (picture, all): (u32, u32) = if m.gpu.is_pal() { (256, 314) } else { (240, 263) }
     let line = m.line_at(t)
     Spu.run(mut m)
     if line == picture {
