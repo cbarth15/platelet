@@ -14,6 +14,20 @@ pub struct Timer {
     pub fired: bool
 }
 
+// Bits of `mode`.
+/// Start again at the target, not after 16 bits.
+priv const TIMER_RESTARTS: u32 = 8
+priv const TIMER_IRQ_AT_TARGET: u32 = 0x10
+priv const TIMER_IRQ_AT_END: u32 = 0x20
+/// More than one interrupt.
+priv const TIMER_REPEATS: u32 = 0x40
+/// The first timer counts the dots of the picture, and the second one scanlines.
+priv const TIMER_OTHER_CLOCK: u32 = 0x100
+/// The third timer counts every eighth cycle.
+priv const TIMER_SLOW: u32 = 0x200
+priv const TIMER_HIT_TARGET: u32 = 0x800
+priv const TIMER_HIT_END: u32 = 0x1000
+
 /// Register `register` of timer `i`: 0 the count, 1 the mode, 2 the target.
 pub fn Timer.read(mut m: Machine, i: u32, register: u32) -> u32 {
     Timer.sync(mut m, i)
@@ -22,7 +36,7 @@ pub fn Timer.read(mut m: Machine, i: u32, register: u32) -> u32 {
         1 => {
             // Looking at the mode clears the two bits that say what the timer has reached.
             let mode = m.timers[i].mode
-            m.timers[i].mode &= ~0x1800
+            m.timers[i].mode &= ~(TIMER_HIT_TARGET | TIMER_HIT_END)
             mode | 0x400
         }
         _ => m.timers[i].target
@@ -49,12 +63,14 @@ pub fn Timer.write(mut m: Machine, i: u32, register: u32, v: u32) {
 priv fn Timer.rate(m: Machine, i: u32) -> u64 {
     let mode = m.timers[i].mode
     match i {
-        0 => if (mode & 0x100) != 0 { 7 * m.gpu.dot_divider() } else { 11 }
-        1 => if (mode & 0x100) != 0 { m.line_cycles().to_u64() * 11 } else { 11 }
-        _ => if (mode & 7) is 1 | 7 { 0 } else if (mode & 0x200) != 0 { 88 } else { 11 }
+        0 => if (mode & TIMER_OTHER_CLOCK) != 0 { 7 * m.gpu.dot_divider() } else { 11 }
+        1 => if (mode & TIMER_OTHER_CLOCK) != 0 { m.line_cycles().to_u64() * 11 } else { 11 }
+        // The lowest bits can stop this one. What they do to the others is left out.
+        _ => if (mode & 7) is 1 | 7 { 0 } else if (mode & TIMER_SLOW) != 0 { 88 } else { 11 }
     }
 }
 
+/// Bring a timer up to date.
 @overflow(wrap)
 pub fn Timer.sync(mut m: Machine, i: u32) {
     let rate = Timer.rate(m, i)
@@ -73,19 +89,19 @@ priv fn Timer.count_on(mut t: Timer, n: u32) -> bool {
     let target = if t.target == 0 { 0x1_0000 } else { t.target }
     if n == 0 { return false }
     let now = t.count + n
-    let hit: u32 = 0
+    let reasons: u32 = 0
     if t.count < target && now >= target {
-        hit = 0x10
-        t.mode |= 0x800
-        if (t.mode & 8) != 0 { now %= target }
+        reasons = TIMER_IRQ_AT_TARGET
+        t.mode |= TIMER_HIT_TARGET
+        if (t.mode & TIMER_RESTARTS) != 0 { now %= target }
     }
     if now > 0xFFFF {
-        hit |= 0x20
-        t.mode |= 0x1000
+        reasons |= TIMER_IRQ_AT_END
+        t.mode |= TIMER_HIT_END
     }
     t.count = now & 0xFFFF
-    if (t.mode & hit) == 0 || t.fired { return false }
-    t.fired = (t.mode & 0x40) == 0
+    if (t.mode & reasons) == 0 || t.fired { return false }
+    t.fired = (t.mode & TIMER_REPEATS) == 0
     true
 }
 
@@ -94,12 +110,11 @@ priv fn Timer.count_on(mut t: Timer, n: u32) -> bool {
 pub fn Timer.plan(mut m: Machine) {
     let best = NEVER
     for i in 0..3u32 {
-        let mode = m.timers[i].mode
+        let Timer { count, mode, target, synced_at, fired } = m.timers[i]
         let rate = Timer.rate(m, i)
-        if (mode & 0x30) != 0 && rate != 0 && !m.timers[i].fired {
-            let c = m.timers[i].count
-            let goal: u32 = if (mode & 0x10) != 0 && c < m.timers[i].target { m.timers[i].target } else { 0x1_0000 }
-            best = std.num.min(best, m.timers[i].synced_at + (goal - c).to_u64() * rate / 11 + 1)
+        if (mode & (TIMER_IRQ_AT_TARGET | TIMER_IRQ_AT_END)) != 0 && rate != 0 && !fired {
+            let goal: u32 = if (mode & TIMER_IRQ_AT_TARGET) != 0 && count < target { target } else { 0x1_0000 }
+            best = std.num.min(best, synced_at + (goal - count).to_u64() * rate / 11 + 1)
         }
     }
     m.events[EVENT_TIMER] = std.num.max(best, m.clock + 32)
