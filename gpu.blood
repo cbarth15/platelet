@@ -3,11 +3,6 @@ namespace platelet
 
 @repr(C)
 pub struct Gpu {
-    /// 1024 by 512 pixels, and room for a vector that starts at the last one.
-    pub vram: [u16; 524304]
-    /// Texels of the current row.
-    pub texels: [u16; 1040]
-
     /// The words of a drawing command so far, and how many it needs.
     pub command: [u32; 16]
     pub command_len: u32
@@ -43,6 +38,11 @@ pub struct Gpu {
     pub dma_direction: u32
     pub field: u32
     pub frames: u32
+
+    /// Texels of the current row.
+    pub texels: [u16; 1040]
+    /// 1024 by 512 pixels, and room for a vector that starts at the last one.
+    pub vram: [u16; 524304]
 }
 
 @repr(C)

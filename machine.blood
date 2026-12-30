@@ -1,6 +1,7 @@
 /// The whole console, its interrupts, and the events that make its devices work at the right time.
 ///
-/// Every array index is masked to its array's size, which is what lets the compiler drop bounds checks.
+/// Every array index is masked to its array's size, which is what lets the compiler drop bounds checks. The devices' big
+/// arrays come last in their structs, because reaching past them takes longer instructions.
 namespace platelet
 
 pub const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF

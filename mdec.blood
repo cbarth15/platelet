@@ -5,17 +5,18 @@ namespace platelet
 pub struct Mdec {
     pub command: u32
     pub words_left: u32
-    /// For brightness, then for colour.
-    pub quantizers: [u8; 128]
-    pub cosines: [i16; 64]
-    pub input: [u16; 131072]
     pub input_len: u32
-    /// Finished pixels, and room for the unused end of a vector.
-    pub output: [u32; 262148]
     pub output_len: u32
     pub output_at: u32
     /// A transfer to RAM waits for more output.
     pub dma_waiting: bool
+
+    /// For brightness, then for colour.
+    pub quantizers: [u8; 128]
+    pub cosines: [i16; 64]
+    pub input: [u16; 131072]
+    /// Finished pixels, and room for the unused end of a vector.
+    pub output: [u32; 262148]
 }
 
 /// Where each value of a block goes: two rows share an array of 32-bit words, and 32 marks the upper half.

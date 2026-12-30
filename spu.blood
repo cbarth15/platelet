@@ -3,9 +3,6 @@ namespace platelet
 
 @repr(C)
 pub struct Spu {
-    pub ram: [u8; 524288]
-    pub registers: [u16; 512]
-    pub voices: [Voice; 24]
     /// Sound is finished up to this time.
     pub synced_at: u64
     pub transfer_address: u32
@@ -13,13 +10,17 @@ pub struct Spu {
     pub ended: u32
     pub noise: u32
     pub noise_timer: u32
-    /// Finished sound, 44.1 kHz stereo, taken away after each frame.
-    pub output: [i16; 8192]
     pub output_len: u32
-    /// CD and XA sound on its way here: a ring of 32768 stereo samples.
-    pub cd_audio: [i16; 65536]
     pub cd_read: u32
     pub cd_write: u32
+
+    pub registers: [u16; 512]
+    pub voices: [Voice; 24]
+    /// Finished sound, 44.1 kHz stereo, taken away after each frame.
+    pub output: [i16; 8192]
+    /// CD and XA sound on its way here: a ring of 32768 stereo samples.
+    pub cd_audio: [i16; 65536]
+    pub ram: [u8; 524288]
 }
 
 @repr(C)
