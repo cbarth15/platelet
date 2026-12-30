@@ -14,7 +14,7 @@ pub fn main() -> u8 {
 @export("platelet_run")
 pub fn run_console(mut m: Machine) -> u8 {
     provide { Sdl, Sys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
-        let .Some(options) = Options.parse(std.os.args()) else {
+        let .Some(options) = Options.parse(std.os.args_bytes()) else {
             std.sys.Stdio.eprintln(HELP)
             return 2
         }
@@ -31,7 +31,7 @@ pub fn run_console(mut m: Machine) -> u8 {
     }
 }
 
-priv fn play(mut m: Machine, card: str) needs { Jit, Sdl, Sys, std.sys.Fs, std.sys.Stdio } {
+priv fn play(mut m: Machine, card: std.path.OsPath) needs { Jit, Sdl, Sys, std.sys.Fs, std.sys.Stdio } {
     let window = Window.open()
     while !window.closed {
         window.read_input(mut m.sio)

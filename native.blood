@@ -52,6 +52,8 @@ pub extern service Sys {
     fn address(@ptr mut of: [u8], from: u64, size: u64) -> u64 = "memmove"
     /// `path` ends in a 0.
     fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open"
+    /// `real` gets 4096 bytes at most. Returns 0 if there is no such file.
+    fn real_path(@ptr path: [u8], @ptr mut real: [u8]) -> u64 = "realpath"
     fn seek(file: i32, offset: i64, from: i32) -> i64 fails { std.os.Errno } = "lseek"
     fn read_at(file: i32, @ptr mut to: [u8], size: u64, offset: i64) -> i64 = "pread"
     /// Only x86 processors have SSE2; any other gets the interpreter.

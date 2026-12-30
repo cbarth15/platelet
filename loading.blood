@@ -1,11 +1,10 @@
-/// From files into the console: the BIOS, a game, and the memory card.
+/// Between files and the console: the BIOS, a game, and the memory card.
 namespace platelet
 
 /// Why Platelet can't start, for the user to read.
 pub struct Error { pub message: str }
 
 /// Switch the console on with everything that the command line names.
-@inline(never)
 pub fn Machine.load(mut m: Machine, options: Options) needs { Sdl, Sys, std.sys.Fs } fails { Error } {
     m.reset()
     m.tty.enabled = options.tty
@@ -19,34 +18,42 @@ pub fn Machine.load(mut m: Machine, options: Options) needs { Sdl, Sys, std.sys.
 }
 
 /// bios.bin in the folder for the user's data, such as ~/.local/share/platelet.
-priv fn default_bios() -> str needs { Sdl } {
-    let .Some(folder) = Sdl.data_folder(c"", c"platelet") else { return "bios.bin" }
-    "${folder.to_str() ?? ""}bios.bin"
+priv fn default_bios() -> std.path.OsPath needs { Sdl } {
+    let .Some(folder) = Sdl.data_folder(c"", c"platelet") else { return std.path.OsPath.from_str("bios.bin") }
+    std.path.OsPath.from_str(folder.to_str() ?? "").join(b"bios.bin")
 }
 
-priv fn Machine.load_bios(mut m: Machine, path: str) needs { std.sys.Fs } fails { Error } {
-    let bytes = std.sys.Fs.read(path) ?? []
+priv fn Machine.load_bios(mut m: Machine, path: std.path.OsPath) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read_os(path) ?? []
     if bytes.len() < 524288 {
         fail Error { message: "No BIOS. Put one at ~/.local/share/platelet/bios.bin, or name it with --bios." }
     }
     for i in 0..131072u32 { m.cpu.ram[BIOS_AT | i] = std.bytes.load_u32_le(bytes, i.to_u64() * 4) }
 }
 
-priv fn Machine.load_game(mut m: Machine, path: str) needs { Sys, std.sys.Fs } fails { Error } {
-    let name = std.text.ascii_lower_str(path)
-    if name.ends_with(".cue") {
-        m.cd.load_cue(path) catch { _ => fail Error { message: "Can't read this cue sheet, or a file it names: $path" } }
-    } else if name.ends_with(".exe") {
-        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error { message: "Can't open the game: $path" } }
+/// The end of the name says what it is: a cue sheet, a program, or the image of a disc with one track.
+priv fn Machine.load_game(mut m: Machine, path: std.path.OsPath) needs { Sys, std.sys.Fs } fails { Error } {
+    let name = path.display_safe()
+    let extension = std.text.ascii_lower_str(name)
+    if extension.ends_with(".cue") {
+        m.cd.load_cue(path) catch {
+            _ => fail Error { message: "Can't read this cue sheet, or a file it names: $name" }
+        }
+    } else if extension.ends_with(".exe") {
+        let bytes = std.sys.Fs.read_os(path) catch {
+            std.sys.IoError { .. } => fail Error { message: "Can't open the game: $name" }
+        }
         m.program_len = m.program.copy_from(bytes).to_u32()
     } else {
-        m.cd.open_file(std.path.OsPath.from_str(path)) catch { _ => fail Error { message: "Can't open the game: $path" } }
+        m.cd.open_file(path) catch { _ => fail Error { message: "Can't open the game: $name" } }
         m.cd.track_count = 1
     }
 }
 
 /// Add an image file to the end of the disc. It stays open for as long as the program runs.
-priv fn CdDrive.open_file(mut cd: CdDrive, path: std.path.OsPath) needs { Sys } fails { std.os.Errno, std.Malformed, std.Overflow } {
+priv fn CdDrive.open_file(mut cd: CdDrive, path: std.path.OsPath)
+    needs { Sys }
+    fails { std.os.Errno, std.Malformed, std.Overflow } {
     if cd.file_count == cd.files.len() { fail std.Overflow {} }
     let file = Sys.open(path.to_cstr()?, std.os.O_RDONLY)?
     cd.files[cd.file_count] = file
@@ -56,9 +63,11 @@ priv fn CdDrive.open_file(mut cd: CdDrive, path: std.path.OsPath) needs { Sys } 
 
 /// Read a cue sheet: one file for all tracks, or one for each. The text in it can be in any encoding.
 @overflow(wrap)
-priv fn CdDrive.load_cue(mut cd: CdDrive, path: str) needs { Sys, std.sys.Fs } fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow } {
-    let folder = std.path.OsPath.from_str(std.path.parent(path) ?? "")
-    let sheet = std.sys.Fs.read(path)?
+priv fn CdDrive.load_cue(mut cd: CdDrive, path: std.path.OsPath)
+    needs { Sys, std.sys.Fs }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow } {
+    let folder = std.path.OsPath.from_bytes(path.parent() ?? b"")
+    let sheet = std.sys.Fs.read_os(path)?
     // Where the current file begins on the disc, and where the gap before the next track does.
     let base: u32 = 0
     let gap: Option<u32> = .None
@@ -77,7 +86,7 @@ priv fn CdDrive.load_cue(mut cd: CdDrive, path: str) needs { Sys, std.sys.Fs } f
         } else if std.bytes.starts_with(line, b"TRACK") {
             gap = .None
         } else if std.bytes.starts_with(line, b"INDEX") {
-            // INDEX number minutes:seconds:frames
+            // INDEX number minutes:seconds:sectors, from the start of the file. 0 is the gap, and 1 the track.
             let column: u64 = 0
             let index = next_number(line, mut column)
             let minutes = next_number(line, mut column)
@@ -106,28 +115,40 @@ priv fn next_number(line: [u8], mut at: u64) -> u32 {
     number
 }
 
-/// Only a missing file means a new card. After any other trouble the program stops, because the next time the game saves
-/// something would replace what is in the file.
-priv fn Sio.load_card(mut sio: Sio, path: str) needs { std.sys.Fs } fails { Error } {
+/// Only a missing file means a new card. After any other trouble the program stops, because the next time the game
+/// saves something would replace what is in the file.
+priv fn Sio.load_card(mut sio: Sio, path: std.path.OsPath) needs { std.sys.Fs } fails { Error } {
     sio.format_card()
-    let saved = std.sys.Fs.read(path) catch {
+    let name = path.display_safe()
+    let saved = std.sys.Fs.read_os(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => return
-        std.sys.IoError { .. } => fail Error { message: "Can't read this memory card: $path" }
+        std.sys.IoError { .. } => fail Error { message: "Can't read this memory card: $name" }
     }
-    if saved.len() != sio.card.len() { fail Error { message: "This memory card has the wrong size: $path" } }
+    if saved.len() != sio.card.len() { fail Error { message: "This memory card has the wrong size: $name" } }
     let _ = sio.card.copy_from(saved)
 }
 
 /// Save the memory card if something changed. If that fails, it's tried again the next time.
 ///
 /// The old file stays until the new one is safely on the disk, so there is a whole card even after a power cut.
-pub fn Sio.save_card(mut sio: Sio, path: str) needs { std.sys.Fs } {
+/// (`std.sys.Fs.write_durable` does this too, and more, but it would make Platelet a tenth larger.)
+pub fn Sio.save_card(mut sio: Sio, path: std.path.OsPath) needs { Sys, std.sys.Fs } {
     if !sio.card_changed { return }
-    let file = std.sys.Fs.open("$path.new", .Truncate) catch { std.sys.IoError { .. } => return }
+    let target = follow_links(path)
+    let new = append(target.clone(), b".new")
+    let file = std.sys.Fs.open_os(new, .Truncate) catch { std.sys.IoError { .. } => return }
     let written = try std.sys.Fs.write_all(file, sio.card)
     let synced = try std.sys.Fs.sync(file, .Ordered)
     std.sys.Fs.close_quiet(move file)
     if written.is_err() || synced.is_err() { return }
-    std.sys.Fs.rename("$path.new", path) catch { std.sys.IoError { .. } => return }
+    std.sys.Fs.rename_os(new, target) catch { std.sys.IoError { .. } => return }
     sio.card_changed = false
+}
+
+/// The file that a path leads to, if there is one.
+priv fn follow_links(path: std.path.OsPath) -> std.path.OsPath needs { Sys } {
+    let real: [u8; 4096] = [0; 4096]
+    let name = path.to_cstr() catch { std.Malformed { .. } => return path.clone() }
+    if Sys.real_path(name, mut real) == 0 { return path.clone() }
+    std.path.OsPath.from_bytes(real[..std.bytes.find_byte(real, 0, 4096, 0)])
 }

@@ -19,6 +19,8 @@ Package {
             "SDL_GameControllerOpen",
             // The folder with the BIOS, and the sectors of a disc.
             "SDL_GetPrefPath", "open", "lseek", "pread",
+            // The file that a link to a memory card leads to.
+            "realpath",
             // The console's one block of memory.
             "mmap",
             // The recompiler: makes its code runnable, then jumps into it (see `Jit` in jit.blood).

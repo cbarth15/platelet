@@ -1,4 +1,4 @@
-/// The command line.
+/// The command line. `@derive(cli.Command)` would write this, but it alone takes more than twice the room of Platelet.
 namespace platelet
 
 pub const HELP: str = """
@@ -16,9 +16,9 @@ Enter start, Backspace select, Tab fast forward, F11 full screen, Esc quit
 """
 
 pub struct Options {
-    pub game: Option<str> = .None
-    pub bios: Option<str> = .None
-    pub card: Option<str> = .None
+    pub game: Option<std.path.OsPath> = .None
+    pub bios: Option<std.path.OsPath> = .None
+    pub card: Option<std.path.OsPath> = .None
     pub intro: bool = false
     /// Off, the interpreter does everything.
     pub recompile: bool = true
@@ -26,26 +26,28 @@ pub struct Options {
 }
 
 /// `.None` if there is a word that makes no sense, or nothing to start.
-pub fn Options.parse(args: [str]) -> Option<Options> {
+pub fn Options.parse(args: [std.bytes.Bytes]) -> Option<Options> {
     let options = Options {}
     let i: u64 = 0
     while i < args.len() {
         let has_value = i + 1 < args.len()
-        match args[i] {
+        // The name of a file can be any bytes.
+        let word = args[i].to_str() ?? ""
+        match word {
             "--intro" => { options.intro = true }
             "--nojit" => { options.recompile = false }
             "--tty" => { options.tty = true }
             "--bios" if has_value => {
                 i += 1
-                options.bios = .Some(args[i].clone())
+                options.bios = .Some(std.path.OsPath.from_bytes(args[i]))
             }
             "--card" if has_value => {
                 i += 1
-                options.card = .Some(args[i].clone())
+                options.card = .Some(std.path.OsPath.from_bytes(args[i]))
             }
-            word => {
+            _ => {
                 if word.starts_with("-") { return .None }
-                options.game = .Some(word.clone())
+                options.game = .Some(std.path.OsPath.from_bytes(args[i]))
             }
         }
         i += 1
@@ -55,4 +57,14 @@ pub fn Options.parse(args: [str]) -> Option<Options> {
 }
 
 /// The memory card: the one that was named, or a file next to the game.
-pub fn Options.card_path(options: Options) -> str { options.card.clone() ?? "${options.game.clone() ?? ""}.mcd" }
+pub fn Options.card_path(options: Options) -> std.path.OsPath {
+    if options.card is .Some(card) { return card.clone() }
+    append(options.game.clone() ?? std.path.OsPath.new(), b".mcd")
+}
+
+/// A path with something added to its last name.
+priv fn append(move path: std.path.OsPath, end: [u8]) -> std.path.OsPath {
+    let bytes = path.into_bytes()
+    bytes.push_bytes(end)
+    std.path.OsPath.from_owned_bytes(move bytes)
+}
