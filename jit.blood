@@ -364,7 +364,7 @@ priv fn has_template(op: u32) -> bool {
 }
 
 /// Is this GTE data register only a value, so that using it has no other effect?
-priv fn is_plain(register: u32) -> bool { register != 15 && register != 28 && register != 29 && register != 31 }
+priv fn is_plain(register: u32) -> bool { !(register is 15 | 28 | 29 | 31) }
 
 /// The effective address: a fixed place in RAM, or eax checked to be in RAM. `x` holds the other operand.
 @overflow(wrap)
@@ -594,8 +594,8 @@ priv fn translate_branch(mut m: Machine, op: u32, pc: u32, n: u32, from: u32) {
     let rs = mips.rs(op)
     let rt = mips.rt(op)
     let instruction = mips.instruction(op)
-    let is_jump = instruction == mips.J || instruction == mips.JAL
-    let compares = instruction == mips.BEQ || instruction == mips.BNE
+    let is_jump = instruction is mips.J | mips.JAL
+    let compares = instruction is mips.BEQ | mips.BNE
     let to = if is_jump { mips.jump_target(op, pc + 4) } else { mips.branch_target(op, pc + 4) }
     if !is_jump { m.jit.op_register(LOAD, R12D, register_offset(rs)) }
     if compares { m.jit.op_register(LOAD, R13D, register_offset(rt)) }
@@ -605,7 +605,7 @@ priv fn translate_branch(mut m: Machine, op: u32, pc: u32, n: u32, from: u32) {
     let delay_slot = m.fetch(pc + 4)
     m.jit.translate(delay_slot, pc, n)
     let all = n + 2
-    if instruction == mips.JR || instruction == mips.JALR {
+    if instruction is mips.JR | mips.JALR {
         m.jit.op_register(STORE, R12D, PC_AT)
         m.jit.spend(all)
         m.jit.jump_to(JLE, EXIT_TIME)

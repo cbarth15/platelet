@@ -52,8 +52,7 @@ pub fn is_gte_command(op: u32) -> bool { op >> 25 == 0x25 }
 /// True for every jump and branch.
 @inline(always)
 pub fn is_branch(op: u32) -> bool {
-    let i = instruction(op)
-    (i >= REGIMM && i <= BGTZ) || i == JR || i == JALR
+    instruction(op) is REGIMM | J | JAL | BEQ | BNE | BLEZ | BGTZ | JR | JALR
 }
 
 /// Does this jump or branch keep the address after its delay slot in `RA`? (JALR may keep it in any register.)
