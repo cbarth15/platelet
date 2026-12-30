@@ -8,7 +8,7 @@ const ZIG: [u8; 64] = [
 
 pub fn mdec_stat(m: M) -> u32 {
     let s = ((m.mcmd >> 3) & 0x780_0000) | (if m.mrem == 0 { 0xFFFF } else { m.mrem - 1 })
-    if m.mop.to_u64() >= m.mout.len() { s |= 0x8000_0000 } else { s |= 0x800_0000 }
+    if m.mop >= m.moutn { s |= 0x8000_0000 } else { s |= 0x800_0000 }
     if m.mrem != 0 { s |= 0x2000_0000 }
     s | 0x1000_0000
 }
@@ -18,15 +18,15 @@ pub fn mdec_ctl(mut m: M, v: u32) {
         m.mrem = 0
         m.mcmd = 0
         m.mop = 0
-        m.mout.clear()
-        m.min.clear()
+        m.moutn = 0
+        m.minn = 0
         m.mpend = false
     }
 }
 
 pub fn mdec_rd(mut m: M) -> u32 {
-    if m.mop.to_u64() >= m.mout.len() { return 0 }
-    let v = m.mout[m.mop.to_u64()]
+    if m.mop >= m.moutn { return 0 }
+    let v = m.mout[m.mop & 0x3_FFFF]
     m.mop += 1
     v
 }
@@ -41,11 +41,12 @@ pub fn mdec_in(mut m: M, w: u32) {
             3 => 32
             _ => 0
         }
-        m.min.clear()
+        m.minn = 0
         return
     }
-    m.min.push(w.to_u16())
-    m.min.push((w >> 16).to_u16())
+    m.min[m.minn & 0x1_FFFF] = w.to_u16()
+    m.min[(m.minn + 1) & 0x1_FFFF] = (w >> 16).to_u16()
+    m.minn += 2
     m.mrem -= 1
     if m.mrem != 0 { return }
     match m.mcmd >> 29 {
@@ -56,7 +57,7 @@ pub fn mdec_in(mut m: M, w: u32) {
                 dma_go(mut m, 1)
             }
         }
-        2 => { for i in 0..m.min.len() {
+        2 => { for i in 0..std.num.min(m.minn, 64) {
             m.mqt[(i * 2) & 127] = m.min[i].to_u8()
             m.mqt[(i * 2 + 1) & 127] = (m.min[i] >> 8).to_u8()
         } }
@@ -64,18 +65,24 @@ pub fn mdec_in(mut m: M, w: u32) {
     }
 }
 
+@overflow(wrap) @inline(always)
+fn word_out(mut m: M, w: u32) {
+    m.mout[m.moutn & 0x3_FFFF] = w
+    m.moutn += 1
+}
+
 @overflow(wrap)
 fn s10(v: u32) -> i32 { (v << 22).to_i32() >> 22 }
 
 /// Unpack one 8x8 block starting at `at`, and undo its cosine transform. Returns where the next one starts.
 @overflow(wrap)
-fn mdec_block(m: M, at: u64, qt: u32, mut out: [i32; 64]) -> u64 {
-    let len = m.min.len()
+fn mdec_block(m: M, at: u32, qt: u32, mut out: [i32; 64]) -> u32 {
+    let len = m.minn
     let p = at
-    while p < len && m.min[p] == 0xFE00 { p += 1 }
+    while p < len && m.min[p & 0x1_FFFF] == 0xFE00 { p += 1 }
     if p >= len { return len }
     let blk: [i32; 64] = [0; 64]
-    let w = m.min[p].to_u32()
+    let w = m.min[p & 0x1_FFFF].to_u32()
     p += 1
     let q = (w >> 10).to_i32()
     let v = s10(w) * m.mqt[qt & 127].to_i32()
@@ -84,7 +91,7 @@ fn mdec_block(m: M, at: u64, qt: u32, mut out: [i32; 64]) -> u64 {
         if q == 0 { v = s10(w) * 2 }
         blk[(if q == 0 { k } else { ZIG[k & 63].to_u32() }) & 63] = std.num.clamp(v, -1024, 1023)
         if p >= len || k == 63 { break }
-        w = m.min[p].to_u32()
+        w = m.min[p & 0x1_FFFF].to_u32()
         p += 1
         k += (w >> 10) + 1
         if k > 63 { break }
@@ -110,22 +117,22 @@ fn idct(a: [i32; 64], mut b: [i32; 64], t: [i32; 64]) {
 
 @overflow(wrap)
 fn mdec_decode(mut m: M) {
-    if m.mop.to_u64() >= m.mout.len() {
-        m.mout.clear()
+    if m.mop >= m.moutn {
+        m.moutn = 0
         m.mop = 0
     }
     let depth = (m.mcmd >> 27) & 3
     let flip: u32 = if (m.mcmd & 0x400_0000) != 0 { 0 } else { 0x80_8080 }
     let deep = depth == 2
     let top: u32 = if (m.mcmd & 0x200_0000) != 0 { 0x8000 } else { 0 }
-    let p: u64 = 0
-    let len = m.min.len()
+    let p: u32 = 0
+    let len = m.minn
     let cr: [i32; 64] = [0; 64]
     let cb: [i32; 64] = [0; 64]
     let ys: [i32; 64] = [0; 64]
     let luma: [i32; 256] = [0; 256]
     while true {
-        while p < len && m.min[p] == 0xFE00 { p += 1 }
+        while p < len && m.min[p & 0x1_FFFF] == 0xFE00 { p += 1 }
         if p >= len { break }
         if depth < 2 {
             p = mdec_block(m, p, 0, mut ys)
@@ -136,7 +143,7 @@ fn mdec_decode(mut m: M) {
                 let q = (std.num.clamp(ys[i], -128, 127).to_u32() ^ flip) & 255
                 w |= (q >> (8 - each)) << (i * each)
                 if ((i + 1) * each) % 32 == 0 {
-                    m.mout.push(w)
+                    word_out(mut m, w)
                     w = 0
                 }
             }
@@ -166,11 +173,11 @@ fn mdec_decode(mut m: M) {
                 if deep {
                     for x in 0..4u32 {
                         let (a, b, d, e) = (c[x * 4], c[x * 4 + 1], c[x * 4 + 2], c[x * 4 + 3])
-                        m.mout.push(a | (b << 24))
-                        m.mout.push((b >> 8) | (d << 16))
-                        m.mout.push((d >> 16) | (e << 8))
+                        word_out(mut m, a | (b << 24))
+                        word_out(mut m, (b >> 8) | (d << 16))
+                        word_out(mut m, (d >> 16) | (e << 8))
                     }
-                } else { for x in 0..8u32 { m.mout.push(c[x * 2] | (c[x * 2 + 1] << 16)) } }
+                } else { for x in 0..8u32 { word_out(mut m, c[x * 2] | (c[x * 2 + 1] << 16)) } }
             }
         }
     }

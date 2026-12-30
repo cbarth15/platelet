@@ -1,7 +1,6 @@
 Package {
     name: "platelet"
     version: "0.1.0"
-    entry: "platelet.main"
-    ffi: Ffi { symbols: ["SDL_*", "mprotect", "memmove", "@indirect"], linux: Link { libs: ["SDL2"], ld_flags: ["-Lvendor/lib"] } }
+    ffi: Ffi { symbols: ["SDL_*", "mprotect", "mmap", "memmove", "write", "platelet_main", "platelet_run", "bench_main", "bench_run", "@indirect"] }
     toolchain: "0.0.28"
 }

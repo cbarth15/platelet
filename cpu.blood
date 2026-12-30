@@ -42,11 +42,11 @@ fn exc(mut m: M, code: u32, pc: u32, next: u32) {
 
 /// Run until the start of the next vertical blank.
 @overflow(wrap)
-pub fn run(mut m: M, d: Vec<std.ReadMap>) needs { Jit } {
+pub fn run(mut m: M) needs { Jit, Sdl } {
     m.done = false
     while !m.done {
         while m.cyc < m.next { if m.jit && plain(m, m.c.pc, m.npc) { recompiled(mut m) } else { burst(mut m) } }
-        events(mut m, d)
+        events(mut m)
         if (m.istat & m.imask) != 0 && (m.sr & 0x401) == 0x401 {
             // A GTE command under an interrupt still runs; the BIOS then skips it.
             let op = fetch(m, m.c.pc)
@@ -67,7 +67,7 @@ fn trap(mut m: M, op: u32) {
                 ram_w32(mut m, v, TRAP_CALL | (ram32(m, v) & 0xFFFF))
             }
         }
-        if m.exe.len() > 0x800 { load_exe(mut m) } else {
+        if m.exen > 0x800 { load_exe(mut m) } else {
             m.c.pc = m.c.r[31]
             m.npc = m.c.pc + 4
         }
@@ -75,7 +75,10 @@ fn trap(mut m: M, op: u32) {
         // The table entry starts with "li $t0, address", which still has to happen.
         m.c.r[8] = op.to_i16().to_u32()
         let f = m.c.r[9] & 0xFF
-        if f == (if m.c.pc == 0xA4 { 0x3C } else { 0x3D }) { m.ttyb.push(m.c.r[4].to_u8()) }
+        if f == (if m.c.pc == 0xA4 { 0x3C } else { 0x3D }) {
+            m.ttyb[m.ttyn & 4095] = m.c.r[4].to_u8()
+            m.ttyn += 1
+        }
     }
 }
 
@@ -90,7 +93,7 @@ pub fn word(v: [u8], i: u64) -> u32 {
 @overflow(wrap)
 fn load_exe(mut m: M) {
     let to = word(m.exe, 0x18)
-    let n = std.num.min(word(m.exe, 0x1C).to_u64(), m.exe.len() - 0x800)
+    let n = std.num.min(word(m.exe, 0x1C), m.exen - 0x800).to_u64()
     for i in 0..n / 4 { ram_w32(mut m, to + i.to_u32() * 4, word(m.exe, 0x800 + i * 4)) }
     m.c.pc = word(m.exe, 0x10)
     m.npc = m.c.pc + 4

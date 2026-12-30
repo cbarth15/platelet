@@ -8,18 +8,22 @@
 namespace platelet
 
 extern service Sys {
+    /// Only x86 processors have SSE2; any other gets the interpreter.
+    fn x86() -> i32 = "SDL_HasSSE2"
     fn protect(at: u64, n: u64, how: i32) -> i32 = "mprotect"
+    fn map(at: u64, n: u64, how: i32, kind: i32, file: i32, off: i64) -> u64 = "mmap"
     /// `memmove` of nothing, for the address it returns.
-    fn address(@ptr mut d: [u8], @ptr s: [u8], n: u64) -> u64 = "memmove"
+    fn address(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove"
 }
 
 extern service Jit {
     @indirect fn enter(code: u64, mut c: Core, @ptr tab: [u32], base: u64, slot: u32) -> u32
 }
 
+@repr(C) @derive(Copy)
 pub struct Block { pub pc: u32, pub n: u32, pub sum: u32 }
 /// The unlikely side of an instruction, placed after its block. `op` 0: only leave.
-@derive(Copy)
+@repr(C) @derive(Copy)
 pub struct Cold { pub at: u64, pub back: u64, pub op: u32, pub reg: u32, pub pc: u32, pub n: u32 }
 
 /// Blocks go in the first part, their unlikely sides in the rest.
@@ -57,14 +61,9 @@ const START: [u8; 74] = [
 
 @overflow(wrap)
 pub fn jit_start(mut m: M) needs { Sys } {
-    if std.os.host_arch_raw() is .Some(a) && a != .X86_64 { return }
-    m.code = Vec.filled<u8>(SIZE + 8192, 0)
-    m.tab = Vec.filled<u32>(655360, 0)
-    let none: [u8; 1] = [0]
-    let base = Sys.address(mut m.code, none, 0)
-    m.cbase = (0 - base) & 4095
-    m.entry = base + m.cbase
-    m.jit = Sys.protect(m.entry, SIZE + 4096, 7) == 0
+    if Sys.x86() == 0 { return }
+    m.entry = Sys.address(mut m.code, 0, 0)
+    m.jit = Sys.protect(m.entry, SIZE, 7) == 0
     bytes(mut m, START)
     m.cc = HOT
 }
@@ -74,7 +73,7 @@ pub fn jit_start(mut m: M) needs { Sys } {
 fn slot(pc: u32) -> u32 { if (pc & 0x1F80_0000) == 0 { pc & 0x1F_FFFC } else { 0x20_0000 | (pc & 0x7_FFFC) } }
 
 @overflow(wrap)
-fn forget(mut m: M, pc: u32) { m.tab[(slot(pc) >> 2).to_u64()] = 0 }
+fn forget(mut m: M, pc: u32) { m.tab[slot(pc) >> 2] = 0 }
 
 /// Run recompiled code until something needs attention.
 @overflow(wrap)
@@ -116,15 +115,15 @@ fn sum(m: M, pc: u32, n: u32) -> u32 {
 /// Forget the blocks whose instructions have changed.
 @overflow(wrap) @inline(never)
 pub fn jit_check(mut m: M) {
-    let k: u64 = 0
-    for i in 0..m.blk.len() {
+    let k: u32 = 0
+    for i in 0..m.blkn {
         let (pc, n, s) = (m.blk[i].pc, m.blk[i].n, m.blk[i].sum)
         if sum(m, pc, n) == s {
             m.blk[k] = Block { pc, n, sum: s }
             k += 1
         } else { forget(mut m, pc) }
     }
-    m.blk.truncate(k)
+    m.blkn = k
 }
 
 // ---- writing machine code ----
@@ -133,7 +132,7 @@ pub fn jit_check(mut m: M) {
 @overflow(wrap) @inline(never)
 fn put_code(mut m: M, v: u32, n: u32) {
     for i in 0..n {
-        m.code[m.cbase + m.cn] = (v >> (i * 8)).to_u8()
+        m.code[m.cn & (SIZE - 1)] = (v >> (i * 8)).to_u8()
         m.cn += 1
     }
 }
@@ -293,7 +292,13 @@ fn access(mut m: M, op: u32, x: u32, code: u32, pc: u32, n: u32) {
     let at = go(mut m, 0x850F, 0)
     alu(mut m, 4, 0x1F_FFFF)
     mem_at(mut m, code, x, 0, RAM)
-    m.cold.push(Cold { at, back: m.cn, op: code, reg: x, pc, n })
+    unlikely(mut m, Cold { at, back: m.cn, op: code, reg: x, pc, n })
+}
+
+@overflow(wrap)
+fn unlikely(mut m: M, c: Cold) {
+    m.cold[m.coldn & 63] = c
+    m.coldn += 1
 }
 
 /// `eax` to a GTE data register, in the form the GTE keeps it.
@@ -349,7 +354,7 @@ fn emit(mut m: M, op: u32, pc: u32, n: u32) {
             // Dividing by 0 or -1 is left to the interpreter.
             bytes(mut m, [0x8D, 0x51, 0x01, 0x83, 0xFA, 0x01])
             let at = go(mut m, 0x860F, 0)
-            m.cold.push(Cold { at, back: 0, op: 0, reg: 0, pc, n })
+            unlikely(mut m, Cold { at, back: 0, op: 0, reg: 0, pc, n })
             if f == 26 { bytes(mut m, [0x99, 0xF7, 0xF9]) } else { bytes(mut m, [0x31, 0xD2, 0xF7, 0xF1]) }
             quotient(mut m)
         }
@@ -489,9 +494,9 @@ fn branch(mut m: M, op: u32, pc: u32, n: u32, from: u32) {
 
 @overflow(wrap) @inline(never)
 fn compile(mut m: M) {
-    if m.cn > HOT - 0x4000 || m.cc > SIZE - 0x4000 {
-        for i in 0..m.tab.len() { m.tab[i] = 0 }
-        m.blk.clear()
+    if m.cn > HOT - 0x4000 || m.cc > SIZE - 0x4000 || m.blkn == 16384 {
+        for i in 0..655360u32 { m.tab[i] = 0 }
+        m.blkn = 0
         m.cn = START.len()
         m.cc = HOT
     }
@@ -500,7 +505,7 @@ fn compile(mut m: M) {
     let from = m.c.pc
     m.acc = NOREG
     m.known = 1
-    m.cold.clear()
+    m.coldn = 0
     // Code that was replaced without a flush is nearly always caught by its first word.
     if slot(from) < 0x20_0000 {
         mem(mut m, 0x81, 7, RAM + slot(from))
@@ -530,7 +535,7 @@ fn compile(mut m: M) {
     }
     let end = m.cn
     m.cn = m.cc
-    for i in 0..m.cold.len() {
+    for i in 0..m.coldn {
         let c = m.cold[i]
         land(mut m, c.at)
         if c.op != 0 {
@@ -546,8 +551,9 @@ fn compile(mut m: M) {
     m.cc = m.cn
     m.cn = end
     let words = n + 2
-    m.tab[(slot(from) >> 2).to_u64()] = start.to_u32()
-    m.blk.push(Block { pc: from, n: words, sum: sum(m, from, words) })
+    m.tab[slot(from) >> 2] = start.to_u32()
+    m.blk[m.blkn] = Block { pc: from, n: words, sum: sum(m, from, words) }
+    m.blkn += 1
     m.page[(from >> 12) & 511] = true
     m.page[(pc >> 12) & 511] = true
 }

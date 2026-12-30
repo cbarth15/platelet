@@ -1,7 +1,5 @@
 /platelet
+/platelet-bench
 /out/
 *.mcd
-*.ppm
-*.png
-*.wav
 .blood/

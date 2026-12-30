@@ -24,173 +24,204 @@ pub struct Core {
     pub scr: [u32; 256], pub ram: [u32; 524288]
 }
 
+/// All of it lives in one block of zeroed memory, so an array costs nothing until it's used.
+@repr(C)
 pub struct M {
-    pub c: Core = Core { r: [0; 32], hi: 0, lo: 0, pc: 0xBFC0_0000, left: 0, at: 0, block: 0, gd: [0; 32], gc: [0; 32], scr: [0; 256], ram: [0; 524288] }
-    pub bios: [u32; 131072] = [0; 131072]
+    /// Recompiled code; first, because it has to start on a page.
+    pub code: [u8; 4194304],
+    pub c: Core,
+    pub bios: [u32; 131072],
     /// Video memory, and room for a vector that starts at its last pixel.
-    pub vram: [u16; 524304] = [0; 524304]
+    pub vram: [u16; 524304],
     /// Texels of the current row.
-    pub tx: [u16; 1040] = [0; 1040]
-    pub sram: [u8; 524288] = [0; 524288]
-    pub card: [u8; 131072] = [0; 131072]
+    pub tx: [u16; 1040],
+    pub sram: [u8; 524288],
+    pub card: [u8; 131072],
     // CPU
-    pub npc: u32 = 0xBFC0_0004
-    pub sr: u32 = 0x0040_0000
-    pub cause: u32 = 0
-    pub epc: u32 = 0
+    pub npc: u32,
+    pub sr: u32,
+    pub cause: u32,
+    pub epc: u32,
     /// Short backward branches known to do real work, by address.
-    pub busy: [u32; 64] = [0; 64]
+    pub busy: [u32; 64],
     // recompiler
-    pub jit: bool = false
-    pub code: Vec<u8> = []
-    /// Where the usable part of `code` starts, in the vector and in memory.
-    pub cbase: u64 = 0
-    pub entry: u64 = 0
+    pub jit: bool,
+    pub entry: u64,
     /// The ends of the hot and the cold code.
-    pub cn: u64 = 0
-    pub cc: u64 = 0
+    pub cn: u64,
+    pub cc: u64,
     /// For each word of RAM, the offset of the code that starts there; then the same for ROM.
-    pub tab: Vec<u32> = []
-    pub blk: Vec<Block> = []
-    pub page: [bool; 512] = [false; 512]
-    pub cold: Vec<Cold> = []
-    pub acc: u32 = 0
-    pub known: u32 = 1
-    pub kv: [u32; 32] = [0; 32]
+    pub tab: [u32; 655360],
+    pub blk: [Block; 16384],
+    pub blkn: u32,
+    pub cold: [Cold; 64],
+    pub coldn: u32,
+    pub page: [bool; 512],
+    pub acc: u32,
+    pub known: u32,
+    pub kv: [u32; 32],
     // time, in CPU cycles
-    pub cyc: u64 = 0
-    pub next: u64 = 0
-    pub ev: [u64; 13] = [NEVER; 13]
-    pub done: bool = false
-    pub istat: u32 = 0
-    pub imask: u32 = 0
+    pub cyc: u64,
+    pub next: u64,
+    pub ev: [u64; 13],
+    pub done: bool,
+    pub istat: u32,
+    pub imask: u32,
     // timers
-    pub tcnt: [u32; 3] = [0; 3]
-    pub tmode: [u32; 3] = [0; 3]
-    pub ttgt: [u32; 3] = [0; 3]
-    pub tat: [u64; 3] = [0; 3]
-    pub tshot: [bool; 3] = [false; 3]
+    pub tcnt: [u32; 3],
+    pub tmode: [u32; 3],
+    pub ttgt: [u32; 3],
+    pub tat: [u64; 3],
+    pub tshot: [bool; 3],
     // DMA
-    pub dma: [u32; 32] = [0; 32]
-    pub mpend: bool = false
+    pub dma: [u32; 32],
+    pub mpend: bool,
     // GPU
-    pub gb: [u32; 16] = [0; 16]
-    pub gn: u32 = 0
-    pub gneed: u32 = 0
-    pub gst: u32 = 0
-    pub tpage: u32 = 0
-    pub twin: u32 = 0
-    pub cx0: i32 = 0
-    pub cy0: i32 = 0
-    pub cx1: i32 = 0
-    pub cy1: i32 = 0
-    pub carea: [u32; 3] = [0; 3]
-    pub ox: i32 = 0
-    pub oy: i32 = 0
-    pub mset: u32 = 0
-    pub mchk: bool = false
-    pub vx: [i32; 4] = [0; 4]
-    pub vy: [i32; 4] = [0; 4]
-    pub vc: [u32; 4] = [0; 4]
-    pub vt: [u32; 4] = [0; 4]
-    pub xx: u32 = 0
-    pub xy: u32 = 0
-    pub xw: u32 = 0
-    pub xh: u32 = 0
-    pub xi: u32 = 0
-    pub xj: u32 = 0
-    pub rx: u32 = 0
-    pub ry: u32 = 0
-    pub rw: u32 = 0
-    pub rh: u32 = 0
-    pub ri: u32 = 0
-    pub rj: u32 = 0
-    pub gread: u32 = 0
-    pub dstart: u32 = 0
-    pub dh: u32 = 0
-    pub dv: u32 = 0x4_0010
-    pub dmode: u32 = 0
-    pub doff: bool = true
-    pub ddir: u32 = 0
-    pub line: u32 = 0
-    pub field: u32 = 0
-    pub frames: u32 = 0
+    pub gb: [u32; 16],
+    pub gn: u32,
+    pub gneed: u32,
+    pub gst: u32,
+    pub tpage: u32,
+    pub twin: u32,
+    pub cx0: i32,
+    pub cy0: i32,
+    pub cx1: i32,
+    pub cy1: i32,
+    pub carea: [u32; 3],
+    pub ox: i32,
+    pub oy: i32,
+    pub mset: u32,
+    pub mchk: bool,
+    pub vx: [i32; 4],
+    pub vy: [i32; 4],
+    pub vc: [u32; 4],
+    pub vt: [u32; 4],
+    pub xx: u32,
+    pub xy: u32,
+    pub xw: u32,
+    pub xh: u32,
+    pub xi: u32,
+    pub xj: u32,
+    pub rx: u32,
+    pub ry: u32,
+    pub rw: u32,
+    pub rh: u32,
+    pub ri: u32,
+    pub rj: u32,
+    pub gread: u32,
+    pub dstart: u32,
+    pub dh: u32,
+    pub dv: u32,
+    pub dmode: u32,
+    pub doff: bool,
+    pub ddir: u32,
+    pub line: u32,
+    pub field: u32,
+    pub frames: u32,
     // SPU
-    pub sreg: [u16; 512] = [0; 512]
-    pub sat: u64 = 0
-    pub staddr: u32 = 0
-    pub sendx: u32 = 0
-    pub va: [u32; 24] = [0; 24]
-    pub vrep: [u32; 24] = [0; 24]
-    pub vpos: [u32; 24] = [0; 24]
-    pub venv: [i32; 24] = [0; 24]
-    pub vph: [u32; 24] = [0; 24]
-    pub vcnt: [u32; 24] = [0; 24]
-    pub vbuf: [i16; 768] = [0; 768]
-    pub noise: u32 = 1
-    pub noisec: u32 = 0
+    pub sreg: [u16; 512],
+    pub sat: u64,
+    pub staddr: u32,
+    pub sendx: u32,
+    pub va: [u32; 24],
+    pub vrep: [u32; 24],
+    pub vpos: [u32; 24],
+    pub venv: [i32; 24],
+    pub vph: [u32; 24],
+    pub vcnt: [u32; 24],
+    pub vbuf: [i16; 768],
+    pub noise: u32,
+    pub noisec: u32,
     /// Finished sound, 44.1 kHz stereo, taken by the front end each frame.
-    pub out: [i16; 8192] = [0; 8192]
-    pub outn: u32 = 0
+    pub out: [i16; 8192],
+    pub outn: u32,
     /// CD and XA sound on its way to the SPU.
-    pub cda: [i16; 65536] = [0; 65536]
-    pub cdr: u32 = 0
-    pub cdw: u32 = 0
+    pub cda: [i16; 65536],
+    pub cdr: u32,
+    pub cdw: u32,
     // CD drive
-    pub cidx: u32 = 0
-    pub cpar: [u8; 16] = [0; 16]
-    pub cpn: u32 = 0
-    pub cres: [u8; 16] = [0; 16]
-    pub crn: u32 = 0
-    pub crp: u32 = 0
-    pub cien: u32 = 0
-    pub cifl: u32 = 0
-    pub ccmd: u32 = 0
-    pub csnd: u32 = 0
-    pub cstat: u32 = 0
-    pub cmode: u32 = 0
-    pub cfile: u32 = 0
-    pub cchan: u32 = 0
-    pub cset: u32 = 0
-    pub clba: u32 = 0
-    pub cmute: bool = false
-    pub csec: [u8; 2352] = [0; 2352]
-    pub cdp: u32 = 0
-    pub cde: u32 = 0
-    pub xah: [i32; 4] = [0; 4]
-    pub xaph: u32 = 0
-    pub trk: Vec<Track> = []
-    pub leadout: u32 = 0
+    pub cidx: u32,
+    pub cpar: [u8; 16],
+    pub cpn: u32,
+    pub cres: [u8; 16],
+    pub crn: u32,
+    pub crp: u32,
+    pub cien: u32,
+    pub cifl: u32,
+    pub ccmd: u32,
+    pub csnd: u32,
+    pub cstat: u32,
+    pub cmode: u32,
+    pub cfile: u32,
+    pub cchan: u32,
+    pub cset: u32,
+    pub clba: u32,
+    pub cmute: bool,
+    pub csec: [u8; 2352],
+    pub cdp: u32,
+    pub cde: u32,
+    pub xah: [i32; 4],
+    pub xaph: u32,
+    /// Open files, the tracks on the disc, and the sector just read.
+    pub file: [u64; 100],
+    pub trk: [Track; 100],
+    pub trkn: u32,
+    pub leadout: u32,
+    pub sec: [u8; 2352],
     // MDEC
-    pub mcmd: u32 = 0
-    pub mrem: u32 = 0
-    pub mqt: [u8; 128] = [0; 128]
-    pub mst: [i32; 64] = [0; 64]
-    pub min: Vec<u16> = []
-    pub mout: Vec<u32> = []
-    pub mop: u32 = 0
+    pub mcmd: u32,
+    pub mrem: u32,
+    pub mqt: [u8; 128],
+    pub mst: [i32; 64],
+    pub min: [u16; 131072],
+    pub minn: u32,
+    pub mout: [u32; 262144],
+    pub moutn: u32,
+    pub mop: u32,
     // controller and memory card port
-    pub pad: u32 = 0xFFFF
-    pub jctl: u32 = 0
-    pub jmode: u32 = 0
-    pub jbaud: u32 = 0
-    pub jrx: u32 = 0xFF
-    pub jhas: bool = false
-    pub jirq: bool = false
-    pub jdev: u32 = 0
-    pub jn: u32 = 0
-    pub jcmd: u32 = 0
-    pub jadr: u32 = 0
-    pub jchk: u32 = 0
-    pub jflag: u32 = 8
-    pub dirty: bool = false
+    pub pad: u32,
+    pub jctl: u32,
+    pub jmode: u32,
+    pub jbaud: u32,
+    pub jrx: u32,
+    pub jhas: bool,
+    pub jirq: bool,
+    pub jdev: u32,
+    pub jn: u32,
+    pub jcmd: u32,
+    pub jadr: u32,
+    pub jchk: u32,
+    pub jflag: u32,
+    pub dirty: bool,
     // front end
-    pub exe: Vec<u8> = []
-    pub tty: bool = false
-    pub ttyb: Vec<u8> = []
+    pub exe: [u8; 2099200],
+    pub exen: u32,
+    pub ttyb: [u8; 4096],
+    pub ttyn: u32,
+    pub name: [u8; 1024],
+    pub path: [u8; 1024],
+    pub arg: [u64; 64],
+    pub tty: bool,
 }
 
-pub struct Track { pub start: u32, pub pre: u32, pub file: u64, pub off: u64, pub audio: bool }
+/// A track: its first sector, where its gap begins, and its place in a file.
+@repr(C) @derive(Copy)
+pub struct Track { pub start: u32, pub pre: u32, pub file: u32, pub off: u32 }
+
+/// Switch on. Only what doesn't start as zero.
+pub fn reset(mut m: M) {
+    m.c.pc = 0xBFC0_0000
+    m.npc = 0xBFC0_0004
+    m.sr = 0x40_0000
+    for i in 0..EVS { m.ev[i] = NEVER }
+    m.ev[EV_LINE] = 2153
+    m.doff = true
+    m.dv = 0x4_0010
+    m.noise = 1
+    m.pad = 0xFFFF
+    m.jrx = 0xFF
+    m.jflag = 8
+}
 
 // ---- plain memory ----
 
@@ -245,7 +276,7 @@ pub fn at(mut m: M, slot: u32, delay: u64) {
 }
 
 @overflow(wrap)
-pub fn events(mut m: M, d: Vec<std.ReadMap>) {
+pub fn events(mut m: M) needs { Sdl } {
     for i in 0..EVS {
         let t = m.ev[i]
         if t <= m.cyc {
@@ -255,7 +286,7 @@ pub fn events(mut m: M, d: Vec<std.ReadMap>) {
                 1 => { for k in 0..3u32 { tmr_sync(mut m, k) } }
                 2 => cd_command(mut m)
                 3 => cd_second(mut m)
-                4 => cd_sector(mut m, t, d)
+                4 => cd_sector(mut m, t)
                 5 => {
                     m.jirq = true
                     raise(mut m, 0x80)
@@ -399,12 +430,12 @@ fn dma_go(mut m: M, ch: u32) {
             a += step
         } }
         1 => {
-            if m.mop + n > m.mout.len().to_u32() {
+            if m.mop + n > m.moutn {
                 m.mpend = true
                 return
             }
             for k in 0..n {
-                ram_w32(mut m, a, m.mout[(m.mop + k).to_u64()])
+                ram_w32(mut m, a, m.mout[(m.mop + k) & 0x3_FFFF])
                 a += step
             }
             m.mop += n
