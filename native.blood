@@ -1,5 +1,5 @@
-/// The C functions that Platelet calls: SDL2, and a few of the system's own. What SDL2 hands out is a plain number here,
-/// since it only ever goes back to SDL2.
+/// The C functions that Platelet calls: SDL2, and a few of the system's own. What SDL2 hands out is a plain number
+/// here, since it only ever goes back to SDL2.
 namespace platelet
 
 pub extern service Sdl {
@@ -11,7 +11,8 @@ pub extern service Sdl {
     fn show_message(flags: u32, title: std.ffi.CStr, @ptr text: [u8], window: u64) -> i32 = "SDL_ShowSimpleMessageBox"
     fn data_folder(company: std.ffi.CStr, program: std.ffi.CStr) -> Option<std.ffi.CStr> = "SDL_GetPrefPath"
 
-    fn create_window(title: std.ffi.CStr, x: i32, y: i32, width: i32, height: i32, flags: u32) -> u64 = "SDL_CreateWindow"
+    fn create_window(title: std.ffi.CStr, x: i32, y: i32, width: i32, height: i32, flags: u32) -> u64
+        = "SDL_CreateWindow"
     fn set_full_screen(window: u64, flags: u32) -> i32 = "SDL_SetWindowFullscreen"
     fn create_renderer(window: u64, driver: i32, flags: u32) -> u64 = "SDL_CreateRenderer"
     fn set_logical_size(renderer: u64, width: i32, height: i32) -> i32 = "SDL_RenderSetLogicalSize"

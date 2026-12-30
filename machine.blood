@@ -1,7 +1,7 @@
 /// The whole console, its interrupts, and the events that make its devices work at the right time.
 ///
-/// Every array index is masked to its array's size, which is what lets the compiler drop bounds checks. The devices' big
-/// arrays come last in their structs, because reaching past them takes longer instructions.
+/// Every array index is masked to its array's size, which is what lets the compiler drop bounds checks. The devices'
+/// big arrays come last in their structs, because reaching past them takes longer instructions.
 namespace platelet
 
 /// The time of an event that isn't planned.
@@ -70,10 +70,11 @@ pub struct Tty {
     pub len: u32
 }
 
-/// The address of memory for a console, all zeros: far too much for the stack, where a value would have to be made first.
+/// The address of memory for a console, all zeros. It's far too much for the stack, where a value would have to be made
+/// first.
 ///
-/// Only a function that C could call can turn an address into a `mut Machine`. That's why each program has one, and calls
-/// it by its C name.
+/// Only a function that C could call can turn an address into a `mut Machine`. That's why each program has one, and
+/// calls it by its C name.
 pub fn Machine.allocate() -> u64 needs { Sys } {
     let (read_write, private_memory): (i32, i32) = (3, 0x22)
     Sys.map(0, std.mem.size_of<Machine>(), read_write, private_memory, -1, 0)
@@ -91,8 +92,8 @@ pub fn Tty.flush(mut tty: Tty) needs { std.sys.Stdio } {
 pub fn Machine.reset(mut m: Machine) {
     m.cpu.pc = 0xBFC0_0000
     m.cpu.status = BOOTING
-    for i in 0..16u32 { m.events[i] = NEVER }
-    m.events[EVENT_LINE] = 16 * 2153
+    // Only the first scanline comes right away.
+    for i in 0..16u32 { m.events[i] = if i == EVENT_LINE { 0 } else { NEVER } }
     m.gpu.display_off = true
     m.gpu.display_lines = DEFAULT_LINES
     m.spu.noise = 1
@@ -205,5 +206,7 @@ priv fn reach_line(mut m: Machine, t: u64) {
         m.gpu.field ^= 1
         line = 0
     }
-    m.plan_line(if m.spu.may_interrupt() { std.num.min((line | 15) + 1, all) } else if line < picture { picture } else { all })
+    let next = if line < picture { picture } else { all }
+    if m.spu.may_interrupt() { next = std.num.min((line | 15) + 1, all) }
+    m.plan_line(next)
 }

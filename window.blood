@@ -1,6 +1,17 @@
 /// The window, with sound and controls.
 namespace platelet
 
+// What SDL calls things: its parts, a window's settings, and the formats of pictures.
+priv const AUDIO_VIDEO_CONTROLLERS: u32 = 0x10 | 0x20 | 0x2000
+priv const CENTRED: i32 = 0x2FFF_0000
+priv const RESIZABLE: u32 = 0x20
+priv const FULL_SCREEN: u32 = 0x1001
+priv const COLOURS_1555: u32 = 0x1553_0F02
+priv const COLOURS_888: u32 = 0x1710_1803
+/// A texture that changes often.
+priv const STREAMING: i32 = 1
+priv const ERROR_MESSAGE: u32 = 0x10
+
 // SDL's events, and the keys that aren't buttons.
 priv const QUIT: u32 = 0x100
 priv const KEY_DOWN: u32 = 0x300
@@ -54,15 +65,13 @@ pub linear struct Window {
 }
 
 pub fn Window.open() -> Window needs { Sdl } {
-    // Sound, video and controllers.
-    let _ = Sdl.init(0x10 | 0x20 | 0x2000)
-    let centered: i32 = 0x2FFF_0000
-    let window = Sdl.create_window(c"Platelet", centered, centered, 960, 720, 0x20)
+    let _ = Sdl.init(AUDIO_VIDEO_CONTROLLERS)
+    let window = Sdl.create_window(c"Platelet", CENTRED, CENTRED, 960, 720, RESIZABLE)
     let renderer = Sdl.create_renderer(window, -1, 0)
     let _ = Sdl.set_logical_size(renderer, 640, 480)
     // VRAM already is a 1555 picture, so it goes to the screen as it is; only film frames need the second texture.
-    let texture15 = Sdl.create_texture(renderer, 0x1553_0F02, 1, 640, 512)
-    let texture24 = Sdl.create_texture(renderer, 0x1710_1803, 1, 640, 512)
+    let texture15 = Sdl.create_texture(renderer, COLOURS_1555, STREAMING, 640, 512)
+    let texture24 = Sdl.create_texture(renderer, COLOURS_888, STREAMING, 640, 512)
     let speaker = Sdl.open_audio(0, 0, AudioSpec {}, 0, 0)
     Sdl.pause_audio(speaker, 0)
     Window { window, renderer, texture15, texture24, speaker }
@@ -112,7 +121,7 @@ pub fn Window.read_input(mut w: Window, mut sio: Sio) needs { Sdl } {
 
 priv fn Window.toggle_full_screen(mut w: Window) needs { Sdl } {
     w.full_screen = !w.full_screen
-    let _ = Sdl.set_full_screen(w.window, if w.full_screen { 0x1001 } else { 0 })
+    let _ = Sdl.set_full_screen(w.window, if w.full_screen { FULL_SCREEN } else { 0 })
 }
 
 /// Show the console's picture.
@@ -133,13 +142,16 @@ pub fn Window.show(w: Window, gpu: Gpu) needs { Sdl } {
 /// A frame lasts as long as its sound. Going 1/64 faster or slower keeps 30 to 60 ms of it waiting; when that's nearly
 /// gone, the next frame comes at once.
 pub fn Window.play(mut w: Window, spu: Spu) needs { Sdl } {
+    // A stereo sample has four bytes.
     let _ = Sdl.queue_audio(w.speaker, spu.output, spu.output_len * 4)
     let waiting = Sdl.queued_audio(w.speaker) / 4
     let length = spu.output_len.to_u64() * Sdl.ticks_per_second() / 44_100
     let now = Sdl.ticks()
     let next = w.next_frame + length
-    if waiting < 512 && w.speaker != 0 { next -= length } else if waiting < 1323 && w.speaker != 0 { next -= length / 64 }
-    if waiting > 2646 { next += length / 64 }
+    if w.speaker != 0 {
+        if waiting < 512 { next -= length } else if waiting < 1323 { next -= length / 64 }
+        if waiting > 2646 { next += length / 64 }
+    }
     // After a break, start afresh.
     if next + length * 4 < now || next > now + length * 4 { next = now }
     w.next_frame = next
