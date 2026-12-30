@@ -49,94 +49,135 @@ pub fn Sio.control(mut sio: Sio, v: u32) {
     if (sio.control & 2) == 0 { sio.step = 0 }
 }
 
+/// The console sends byte `v`, and gets one back at the same time.
 @overflow(wrap)
-pub fn Sio.write(mut m: Machine, b: u32) {
+pub fn Sio.write(mut m: Machine, v: u32) {
     m.sio.has_received = true
     m.sio.received = 0xFF
+    // Only while the devices in slot 1 are selected.
     if (m.sio.control & 0x2002) != 2 { return }
     let n = m.sio.step
     m.sio.step += 1
-    if n == 0 { m.sio.device = b }
-    let ack = if m.sio.device == 1 { pad_byte(mut m, n) } else if m.sio.device == 0x81 { card_byte(mut m, n, b) } else { false }
-    if ack && (m.sio.control & 0x1000) != 0 { m.schedule(EVENT_SIO, 500) }
+    if n == 0 { m.sio.device = v }
+    let wants_more = match m.sio.device {
+        PAD => m.sio.pad_byte(n)
+        CARD => m.sio.card_byte(n, v)
+        _ => false
+    }
+    if wants_more && (m.sio.control & 0x1000) != 0 { m.schedule(EVENT_SIO, 500) }
 }
 
-priv fn pad_byte(mut m: Machine, n: u32) -> bool {
-    m.sio.received = match n {
+// The first byte says which device is meant.
+priv const PAD: u32 = 0x01
+priv const CARD: u32 = 0x81
+
+// The second byte for a card is a command.
+priv const CARD_READ: u32 = 0x52
+priv const CARD_WRITE: u32 = 0x57
+priv const CARD_DESCRIBE: u32 = 0x53
+/// The end of an exchange, if nothing went wrong.
+priv const CARD_GOOD: u32 = 0x47
+
+/// What the pad answers to byte `n`. Returns whether it wants more, like the functions below.
+priv fn Sio.pad_byte(mut sio: Sio, n: u32) -> bool {
+    sio.received = match n {
+        // A digital pad, then its buttons.
         1 => 0x41
         2 => 0x5A
-        3 => m.sio.buttons & 0xFF
-        4 => m.sio.buttons >> 8
+        3 => sio.buttons & 0xFF
+        4 => sio.buttons >> 8
         _ => 0xFF
     }
     n < 4
 }
 
+/// What the memory card answers to byte `n`, which is `v`.
 @overflow(wrap)
-priv fn card_byte(mut m: Machine, n: u32, b: u32) -> bool {
+priv fn Sio.card_byte(mut sio: Sio, n: u32, v: u32) -> bool {
     if n == 0 { return true }
     if n == 1 {
-        m.sio.card_command = b
-        m.sio.received = m.sio.card_flag
-        return b == 0x52 || b == 0x57 || b == 0x53
+        sio.card_command = v
+        sio.received = sio.card_flag
+        return v is CARD_READ | CARD_WRITE | CARD_DESCRIBE
     }
-    if m.sio.card_command == 0x53 {
-        let id: [u8; 8] = [0x5A, 0x5D, 0x5C, 0x5D, 4, 0, 0, 0x80]
-        m.sio.received = id[(n - 2) & 7].to_u32()
+    if sio.card_command == CARD_DESCRIBE {
+        let answer: [u8; 8] = [0x5A, 0x5D, 0x5C, 0x5D, 4, 0, 0, 0x80]
+        sio.received = answer[(n - 2) & 7].to_u32()
         return n < 9
     }
     match n {
-        2 => { m.sio.received = 0x5A }
-        3 => { m.sio.received = 0x5D }
+        2 => { sio.received = 0x5A }
+        3 => { sio.received = 0x5D }
+        // The number of a frame, which has 128 bytes.
         4 => {
-            m.sio.card_address = (b & 3) << 15
-            m.sio.card_checksum = b
-            m.sio.received = 0
+            sio.card_address = (v & 3) << 15
+            sio.card_checksum = v
+            sio.received = 0
         }
         5 => {
-            m.sio.card_address |= b << 7
-            m.sio.card_checksum ^= b
-            m.sio.received = 0
+            sio.card_address |= v << 7
+            sio.card_checksum ^= v
+            sio.received = 0
         }
-        _ => {
-            if m.sio.card_command == 0x52 {
-                if n < 8 { m.sio.received = if n == 6 { 0x5C } else { 0x5D } }
-                else if n < 10 { m.sio.received = if n == 8 { m.sio.card_address >> 15 } else { (m.sio.card_address >> 7) & 0xFF } }
-                else if n < 138 {
-                    m.sio.received = m.sio.card[(m.sio.card_address + n - 10) & 0x1_FFFF].to_u32()
-                    m.sio.card_checksum ^= m.sio.received
-                } else if n == 138 { m.sio.received = m.sio.card_checksum } else { m.sio.received = 0x47 }
-                return n < 139
-            }
-            if n < 134 {
-                m.sio.card[(m.sio.card_address + n - 6) & 0x1_FFFF] = b.to_u8()
-                m.sio.received = 0
-            } else if n == 134 { m.sio.received = 0 }
-            else if n < 137 { m.sio.received = if n == 135 { 0x5C } else { 0x5D } }
-            else {
-                m.sio.received = 0x47
-                m.sio.card_flag = 0
-                m.sio.card_changed = true
-            }
-            return n < 137
-        }
+        _ => { return if sio.card_command == CARD_READ { sio.read_frame(n) } else { sio.write_frame(n, v) } }
     }
     true
 }
 
-/// An empty, formatted card.
+@overflow(wrap)
+priv fn Sio.read_frame(mut sio: Sio, n: u32) -> bool {
+    sio.received = match n {
+        6 => 0x5C
+        7 => 0x5D
+        8 => sio.card_address >> 15
+        9 => (sio.card_address >> 7) & 0xFF
+        138 => sio.card_checksum
+        _ if n < 138 => {
+            let v = sio.card[(sio.card_address + n - 10) & 0x1_FFFF].to_u32()
+            sio.card_checksum ^= v
+            v
+        }
+        _ => CARD_GOOD
+    }
+    n < 139
+}
+
+@overflow(wrap)
+priv fn Sio.write_frame(mut sio: Sio, n: u32, v: u32) -> bool {
+    sio.received = match n {
+        // The checksum isn't checked.
+        134 => 0
+        135 => 0x5C
+        136 => 0x5D
+        _ if n < 134 => {
+            sio.card[(sio.card_address + n - 6) & 0x1_FFFF] = v.to_u8()
+            0
+        }
+        _ => {
+            sio.card_flag = 0
+            sio.card_changed = true
+            CARD_GOOD
+        }
+    }
+    n < 137
+}
+
+/// An empty, formatted card. Its first 16 frames are a directory, and the next 20 are for broken ones.
 @overflow(wrap)
 pub fn Sio.format_card(mut sio: Sio) {
     sio.card[0] = 'M'
     sio.card[1] = 'C'
+    // The last byte of a frame is its checksum.
     sio.card[127] = 0x0E
-    for f in 1..36u32 {
-        let o = f * 128
-        sio.card[(o + 8) & 0x1_FFFF] = 0xFF
-        sio.card[(o + 9) & 0x1_FFFF] = 0xFF
-        if f < 16 {
-            sio.card[o & 0x1_FFFF] = 0xA0
-            sio.card[(o + 127) & 0x1_FFFF] = 0xA0
-        } else { for k in 0..4u32 { sio.card[(o + k) & 0x1_FFFF] = 0xFF } }
+    for frame in 1..36u32 {
+        let at = frame * 128
+        // Nothing follows.
+        sio.card[(at + 8) & 0x1_FFFF] = 0xFF
+        sio.card[(at + 9) & 0x1_FFFF] = 0xFF
+        if frame < 16 {
+            // Free.
+            sio.card[at & 0x1_FFFF] = 0xA0
+            sio.card[(at + 127) & 0x1_FFFF] = 0xA0
+        } else { for i in 0..4u32 { sio.card[(at + i) & 0x1_FFFF] = 0xFF } }
     }
 }
