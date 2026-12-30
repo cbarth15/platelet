@@ -7,6 +7,7 @@ extern service Sdl {
     fn quit() -> () = "SDL_Quit"
     fn delay(ms: u32) -> () = "SDL_Delay"
     fn ticks() -> u64 = "SDL_GetPerformanceCounter"
+    fn second() -> u64 = "SDL_GetPerformanceFrequency"
     fn error(flags: u32, title: std.ffi.CStr, text: std.ffi.CStr, w: u64) -> i32 = "SDL_ShowSimpleMessageBox"
     fn window(title: std.ffi.CStr, x: i32, y: i32, w: i32, h: i32, flags: u32) -> u64 = "SDL_CreateWindow"
     fn fullscreen(w: u64, flags: u32) -> i32 = "SDL_SetWindowFullscreen"
@@ -272,7 +273,7 @@ fn play(mut m: M) needs { Sdl, Jit } {
     let ren = Sdl.renderer(win, -1, 0)
     let _ = Sdl.logical(ren, 640, 480)
     // VRAM already is a 1555 picture, so it goes to the screen as it is; only film frames need the second texture.
-    let t15 = Sdl.texture(ren, 0x1557_1002, 1, 640, 512)
+    let t15 = Sdl.texture(ren, 0x1553_0F02, 1, 640, 512)
     let t24 = Sdl.texture(ren, 0x1710_1803, 1, 640, 512)
     // 44100 Hz, 16-bit stereo, 512 samples at a time.
     let spec: [u8; 32] = [0; 32]
@@ -284,6 +285,7 @@ fn play(mut m: M) needs { Sdl, Jit } {
     spec[9] = 2
     let dev = Sdl.audio(0, 0, spec, 0, 0)
     Sdl.pause(dev, 0)
+    let due: u64 = 0
     let e: [u8; 64] = [0; 64]
     let (fast, full, quit) = (false, false, false)
     while !quit {
@@ -338,10 +340,17 @@ fn play(mut m: M) needs { Sdl, Jit } {
             Sdl.present(ren)
         }
         if !fast {
-            // Sound sets the pace; without a sound card, the clock does.
+            // A frame lasts as long as its sound. Going 1/64 faster or slower keeps 30 to 60 ms of it waiting;
+            // when that's nearly gone, the next frame comes at once.
             let _ = Sdl.queue(dev, m.out, m.outn * 4)
-            if dev == 0 { Sdl.delay(16) }
-            while Sdl.queued(dev) > 44_100 * 4 / 20 { Sdl.delay(1) }
+            let step = m.outn.to_u64() * Sdl.second() / 44100
+            let wait = Sdl.queued(dev) / 4
+            due += step
+            if wait < 1323 && dev != 0 { due -= if wait < 512 { step } else { step / 64 } }
+            if wait > 2646 { due += step / 64 }
+            let now = Sdl.ticks()
+            if due + step * 4 < now || due > now + step * 4 { due = now }
+            while Sdl.ticks() < due { Sdl.delay(1) }
         }
         m.outn = 0
         if m.dirty && (m.frames % 32 == 0 || quit) { save_card(mut m) }
