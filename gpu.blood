@@ -493,7 +493,8 @@ fn sprite(mut m: M, op: u32) {
     let xa = std.num.max(x, m.cx0)
     let xb = std.num.min(x + sw, m.cx1)
     if xa >= xb { return }
-    let u = ((m.gb[2] & 255).to_i32() + (xa - x) * du) << 16
+    // A mirrored one starts at an odd texel.
+    let u = (((m.gb[2] & 255) | ((m.tpage >> 12) & 1)).to_i32() + (xa - x) * du) << 16
     let (r, g, b) = ((c << 16).to_i32() & 0xFF_0000, (c << 8).to_i32() & 0xFF_0000, c.to_i32() & 0xFF_0000)
     for j in std.num.max(y, m.cy0)..std.num.min(y + sh, m.cy1) {
         let v = ((m.gb[2] >> 8) & 255).to_i32() + (j - y) * dv

@@ -402,13 +402,15 @@ fn tmr_plan(mut m: M) {
 // ---- DMA ----
 
 @overflow(wrap)
-fn dma_wr(mut m: M, reg: u32, v: u32) {
+fn dma_wr(mut m: M, reg: u32, w: u32) {
+    // Channel 6 only has three control bits, one of which has to start it, and always counts down.
+    let v = if reg == 26 { (w & 0x5100_0000) | 2 } else { w }
     if reg == 29 {
         m.dma[29] = (m.dma[29] & 0x7F00_0000 & ~v) | (v & 0xFF_803F)
         return
     }
     m.dma[reg & 31] = v
-    if (reg & 3) == 2 && reg < 28 && (v & 0x100_0000) != 0 { dma_go(mut m, reg >> 2) }
+    if (reg & 3) == 2 && reg < 28 && (v & 0x100_0000) != 0 && (reg != 26 || (v & 0x1000_0000) != 0) { dma_go(mut m, reg >> 2) }
 }
 
 @overflow(wrap)
