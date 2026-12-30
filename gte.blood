@@ -50,11 +50,17 @@ priv fn Gte.transform(mut gte: Gte, mx: u32, x: i64, y: i64, z: i64, tr: u32, sf
     }
 }
 
+/// Two signed halves of a register.
+@inline(always)
+priv fn halves(v: u32) -> (i64, i64) { (v.to_i16().to_i64(), (v >> 16).to_i16().to_i64()) }
+
+/// Vector `n`: V0 to V2, or IR1 to IR3 for 3.
 @overflow(wrap)
 @inline(always)
 priv fn Gte.vector(gte: Gte, n: u32) -> (i64, i64, i64) {
-    let xy = gte.data[(n * 2) & 31]
-    (xy.to_i16().to_i64(), (xy >> 16).to_i16().to_i64(), gte.data[(n * 2 + 1) & 31].to_i16().to_i64())
+    if n == 3 { return (gte.ir(1), gte.ir(2), gte.ir(3)) }
+    let (x, y) = halves(gte.data[(n * 2) & 31])
+    (x, y, gte.data[(n * 2 + 1) & 31].to_i16().to_i64())
 }
 
 priv fn Gte.set_mac0(mut gte: Gte, v: i64) {
@@ -143,7 +149,7 @@ priv fn Gte.light(mut gte: Gte, n: u32, kind: u32, sf: i64, lm: i64) {
         let (x, y, z) = gte.vector(n)
         gte.transform(8, x, y, z, 32, sf, lm)
     }
-    let (x, y, z) = (gte.ir(1), gte.ir(2), gte.ir(3))
+    let (x, y, z) = gte.vector(3)
     gte.transform(16, x, y, z, 13, sf, lm)
     if kind == 0 {
         gte.push_colour()
@@ -171,32 +177,24 @@ pub fn Gte.run(mut gte: Gte, op: u32) {
         0x01 => gte.project(0, sf, lm, true)
         0x30 => { for i in 0..3u32 { gte.project(i, sf, lm, i == 2) } }
         0x06 => {
-            let a = gte.data[12]
-            let b = gte.data[13]
-            let c = gte.data[14]
-            let (ax, ay) = (a.to_i16().to_i64(), (a >> 16).to_i16().to_i64())
-            let (bx, by) = (b.to_i16().to_i64(), (b >> 16).to_i16().to_i64())
-            let (cx, cy) = (c.to_i16().to_i64(), (c >> 16).to_i16().to_i64())
+            let (ax, ay) = halves(gte.data[12])
+            let (bx, by) = halves(gte.data[13])
+            let (cx, cy) = halves(gte.data[14])
             gte.set_mac0(ax * by + bx * cy + cx * ay - ax * cy - bx * ay - cx * by)
         }
         0x0C => {
-            let (x, y, z) = (gte.ir(1), gte.ir(2), gte.ir(3))
+            let (x, y, z) = gte.vector(3)
             let (a, b, c) = (gte.half(0, 0), gte.half(0, 4), gte.half(0, 8))
             gte.set_mac(1, z * b - y * c, sf, lm)
             gte.set_mac(2, x * c - z * a, sf, lm)
             gte.set_mac(3, y * a - x * b, sf, lm)
         }
         0x12 => {
-            let v = (op >> 15) & 3
-            let (x, y, z) = if v < 3 { gte.vector(v) } else { (gte.ir(1), gte.ir(2), gte.ir(3)) }
-            let tr: u32 = match (op >> 13) & 3 {
-                0 => 5
-                1 => 13
-                2 => 21
-                _ => 32
-            }
-            if tr == 21 { gte.transform(((op >> 17) & 3) * 8, 0, y, z, 32, sf, lm) }
-            else { gte.transform(((op >> 17) & 3) * 8, x, y, z, tr, sf, lm) }
+            let (x, y, z) = gte.vector((op >> 15) & 3)
+            let add = (op >> 13) & 3
+            // The console gets the far colour wrong: it isn't added, and the first column gets lost.
+            if add == 2 { x = 0 }
+            gte.transform(((op >> 17) & 3) * 8, x, y, z, [5u32, 13, 32, 32][add], sf, lm)
         }
         0x10 => gte.fog(wide_rgb(gte.data[6]), sf, lm)
         0x2A => { for _ in 0..3u32 { gte.fog(wide_rgb(gte.data[20]), sf, lm) } }
