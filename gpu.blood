@@ -279,7 +279,7 @@ struct Paint {
     /// Texture depth: 0 none, 1 to 3 for 4, 8 and 15 bits.
     tex: u32, shade: bool, semi: bool, mchk: bool, mode: u32,
     /// Where in VRAM the texture page and the palette start, and the texture window.
-    page: u32, clut: u32, keep: u64, put: u64,
+    page: u32, col: u32, clut: u32, keep: u64, put: u64,
     /// Steps per pixel: v and u as 16.16 in one number, and the colours.
     duv: u64, dc: [i32; 3],
     flat: simd<u16, 16>, mset: simd<u16, 16>
@@ -296,7 +296,7 @@ fn count() -> simd<u16, 16> { std.simd.u16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7
 fn row(mut m: M, w: Paint, di: u32, n: u32, uv0: u64, c0: [i32; 3]) {
     let uv = uv0
     if w.tex != 0 {
-        let (page, clut) = (w.page, w.clut)
+        let (page, col, clut) = (w.page, w.col, w.clut)
         for i in 0..n {
             // Only the texel's u (from bit 16) and v (from bit 48) survive the mask, so each needs one shift.
             let t = (uv & w.keep) | w.put
@@ -307,9 +307,9 @@ fn row(mut m: M, w: Paint, di: u32, n: u32, uv0: u64, c0: [i32; 3]) {
                 let x = m.vram[(line + (u >> 2)) & 0x7_FFFF].to_u32()
                 m.vram[(clut + ((x >> ((u & 3) * 4)) & 15)) & 0x7_FFFF]
             } else if w.tex == 2 {
-                let x = m.vram[(line + (u >> 1)) & 0x7_FFFF].to_u32()
+                let x = m.vram[(line + ((col + (u >> 1)) & 1023)) & 0x7_FFFF].to_u32()
                 m.vram[(clut + ((x >> ((u & 1) * 8)) & 255)) & 0x7_FFFF]
-            } else { m.vram[(line + u) & 0x7_FFFF] }
+            } else { m.vram[(line + ((col + u) & 1023)) & 0x7_FFFF] }
         }
     }
     let k = all(31)
@@ -362,7 +362,8 @@ fn paint(m: M, op: u32, clut: u32, c: u32) -> Paint {
     Paint {
         tex, semi: (op & 2) != 0, mchk: m.mchk, mode: (m.tpage >> 5) & 3
         shade: if tex != 0 { (op & 1) == 0 && ((op & 0x30) == 0x30 || (c & 0xFF_FFFF) != 0x80_8080) } else { (op & 0x30) == 0x30 }
-        page: ((m.tpage & 15) << 6) | ((m.tpage & 16) << 14), clut: ((clut & 0x3F) << 4) | (((clut >> 6) & 511) << 10)
+        // Only 8-bit and direct colour textures can reach past the right edge; those add the column on their own.
+        page: (if tex == 1 { (m.tpage & 15) << 6 } else { 0 }) | ((m.tpage & 16) << 14), col: (m.tpage & 15) << 6, clut: ((clut & 0x3F) << 4) | (((clut >> 6) & 511) << 10)
         keep: ((255 & ~mu).to_u64() << 16) | ((255 & ~mv).to_u64() << 48)
         put: ((((m.twin >> 10) & 31) << 3 & mu).to_u64() << 16) | ((((m.twin >> 15) & 31) << 3 & mv).to_u64() << 48)
         duv: 0, dc: [0; 3], flat: all(rgb15(c)), mset: all(m.mset), ramp: [all(0), all(0), all(0)]
