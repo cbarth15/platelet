@@ -177,10 +177,7 @@ priv fn copy_to_gpu(mut m: Machine, mut span: Span) {
 @overflow(wrap)
 priv fn copy_from_cd(mut m: Machine, mut span: Span) {
     let start = span.address
-    for _ in 0..span.words {
-        let word = CdDrive.read_word(mut m)
-        m.write_ram(span.next(), word)
-    }
+    for _ in 0..span.words { m.write_ram(span.next(), m.cd.read_word()) }
     // A program that loads the next part of itself doesn't always flush the cache.
     if m.jit.pages[(start >> 12) & 511] || m.jit.pages[(span.address >> 12) & 511] { Recompiler.recheck(mut m) }
 }

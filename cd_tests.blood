@@ -1,6 +1,7 @@
 namespace platelet
 
 test "disc times count in decimal digits" {
-    for i in 0..100u32 { assert unbcd(bcd(i).to_u32().to_u8()) == i }
-    assert bcd(59) == 0x59
+    assert disc_time(LEAD_IN) == (0, 2, 0)
+    assert disc_time((71 * 60 + 23) * 75 + 74) == (0x71, 0x23, 0x74)
+    for i in 0..100u32 { assert unbcd(bcd(i)) == i }
 }
