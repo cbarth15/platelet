@@ -37,6 +37,7 @@ platelet: a tiny PlayStation emulator
   --tty           print what the program prints
   --headless N    run N frames as fast as possible, without a window
   --shot FILE     with --headless, save the last frame as a .ppm
+  --vram FILE     with --headless, save all of video memory
   --wav FILE      with --headless, save the sound
   --press F:HEX   with --headless, hold these buttons for 6 frames from frame F
 
@@ -69,7 +70,7 @@ pub fn main() -> u8 {
 fn start() needs { Sdl, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let m = M {}
     let args = std.os.args()
-    let (bios, game, card, shot, wav) = ("", "", "", "", "")
+    let (bios, game, card, shot, vram, wav) = ("", "", "", "", "", "")
     let press: Vec<(u32, u32)> = []
     let limit: u64 = 0
     let intro = false
@@ -82,6 +83,7 @@ fn start() needs { Sdl, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys
             "--bios" => { bios = v }
             "--card" => { card = v }
             "--shot" => { shot = v }
+            "--vram" => { vram = v }
             "--wav" => { wav = v }
             "--headless" => { limit = std.num.parse_u64(v)? }
             "--press" => {
@@ -110,7 +112,7 @@ fn start() needs { Sdl, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys
         return
     }
     let rom = std.sys.Fs.read(bios)?
-    for k in 0..std.num.min(rom.len(), 524288) { m.bios[k] = rom[k] }
+    if rom.len() >= 524288 { for k in 0..131072u64 { m.bios[k] = word(rom, k * 4) } }
     let low = std.text.ascii_lower_str(game)
     let disc: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
     defer close_disc(move disc)
@@ -124,7 +126,7 @@ fn start() needs { Sdl, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys
         disc.push_linear(move map)
     }
     if !game.is_empty() && !intro {
-        for k in 0..4u32 { m.bios[0x18000 + k] = (TRAP_SHELL >> (k * 8)).to_u8() }
+        m.bios[0x6000] = TRAP_SHELL
     }
     if card.is_empty() && !game.is_empty() { card = "$game.mcd" }
     card_format(mut m)
@@ -133,7 +135,7 @@ fn start() needs { Sdl, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys
         for k in 0..std.num.min(c.len(), 131072) { m.card[k] = c[k] }
     }
     m.ev[EV_LINE] = 2153
-    if limit > 0 { headless(mut m, disc, limit, shot, wav, press)? } else { play(mut m, disc, card)? }
+    if limit > 0 { headless(mut m, disc, limit, shot, vram, wav, press)? } else { play(mut m, disc, card)? }
 }
 
 fn close_disc(move d: Vec<std.ReadMap>) {
@@ -205,7 +207,7 @@ fn picture(m: M) -> std.bytes.Bytes {
 }
 
 @overflow(wrap)
-fn headless(mut m: M, d: Vec<std.ReadMap>, limit: u64, shot: str, wav: str, press: Vec<(u32, u32)>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn headless(mut m: M, d: Vec<std.ReadMap>, limit: u64, shot: str, vram: str, wav: str, press: Vec<(u32, u32)>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let snd = std.bytes.Bytes.new()
     let t0 = std.perf.now_ns()
     for _ in 0..limit {
@@ -221,6 +223,11 @@ fn headless(mut m: M, d: Vec<std.ReadMap>, limit: u64, shot: str, wav: str, pres
     std.enc.push_hex(mut pc, [(m.pc >> 24).to_u8(), (m.pc >> 16).to_u8(), (m.pc >> 8).to_u8(), m.pc.to_u8()], 4)
     std.sys.Stdio.eprintln("$limit frames in $ms ms, ${limit * 1000 / std.num.max(ms, 1)} fps, pc $pc")
     if !shot.is_empty() { std.sys.Fs.write(shot, std.bytes.Bytes.into_vec(move picture(m)))? }
+    if !vram.is_empty() {
+        let b = std.bytes.Bytes.new()
+        for p in m.vram { b.push_u16_le(p) }
+        std.sys.Fs.write(vram, std.bytes.Bytes.into_vec(move b))?
+    }
     if !wav.is_empty() {
         let h = std.bytes.Bytes.new()
         let n = snd.len().to_u32()
@@ -234,8 +241,6 @@ fn headless(mut m: M, d: Vec<std.ReadMap>, limit: u64, shot: str, wav: str, pres
         std.sys.Fs.write(wav, std.bytes.Bytes.into_vec(move h))?
     }
 }
-
-fn e32(e: [u8], i: u64) -> u32 { e[i].to_u32() | (e[i + 1].to_u32() << 8) | (e[i + 2].to_u32() << 16) | (e[i + 3].to_u32() << 24) }
 
 /// The pad bit for a key, by scancode.
 fn key(c: u32) -> u32 {
@@ -286,12 +291,12 @@ fn play(mut m: M, d: Vec<std.ReadMap>, card: str) needs { Sdl, std.sys.Fs } fail
     let quit = false
     while !quit {
         while Sdl.poll(mut e) != 0 {
-            let kind = e32(e, 0)
+            let kind = word(e, 0)
             let on = kind == 0x300 || kind == 0x651
             match kind {
                 0x100 => { quit = true }
                 0x300 | 0x301 => {
-                    let c = e32(e, 16)
+                    let c = word(e, 16)
                     if c == 41 { quit = true }
                     if c == 43 { fast = on }
                     if c == 68 && on && e[13] == 0 {
@@ -305,7 +310,7 @@ fn play(mut m: M, d: Vec<std.ReadMap>, card: str) needs { Sdl, std.sys.Fs } fail
                     m.pad = if on { m.pad & ~b } else { m.pad | b }
                 }
                 0x650 => {
-                    let v = (e32(e, 16) & 0xFFFF).to_i16().to_i32()
+                    let v = (word(e, 16) & 0xFFFF).to_i16().to_i32()
                     let (lo, hi): (u32, u32) = match e[12] {
                         0 => (0x80, 0x20)
                         1 => (0x10, 0x40)
@@ -317,7 +322,7 @@ fn play(mut m: M, d: Vec<std.ReadMap>, card: str) needs { Sdl, std.sys.Fs } fail
                     if v < -16000 { m.pad &= ~lo }
                     if v > 16000 { m.pad &= ~hi }
                 }
-                0x653 => { let _ = Sdl.joystick(e32(e, 8).to_i32()) }
+                0x653 => { let _ = Sdl.joystick(word(e, 8).to_i32()) }
                 _ => {}
             }
         }

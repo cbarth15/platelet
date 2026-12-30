@@ -14,12 +14,12 @@ pub const EV_DMA: u32 = 6
 pub const EVS: u32 = 13
 
 pub struct M {
-    pub ram: [u8; 2097152] = [0; 2097152]
-    pub bios: [u8; 524288] = [0; 524288]
+    pub ram: [u32; 524288] = [0; 524288]
+    pub bios: [u32; 131072] = [0; 131072]
     pub vram: [u16; 524288] = [0; 524288]
     pub sram: [u8; 524288] = [0; 524288]
     pub card: [u8; 131072] = [0; 131072]
-    pub scr: [u8; 1024] = [0; 1024]
+    pub scr: [u32; 256] = [0; 256]
     // CPU
     pub r: [u32; 32] = [0; 32]
     pub hi: u32 = 0
@@ -29,6 +29,8 @@ pub struct M {
     pub sr: u32 = 0x0040_0000
     pub cause: u32 = 0
     pub epc: u32 = 0
+    /// Short backward branches known to do real work, by address.
+    pub busy: [u32; 64] = [0; 64]
     // time, in CPU cycles
     pub cyc: u64 = 0
     pub next: u64 = 0
@@ -170,45 +172,37 @@ pub struct Track { pub start: u32, pub pre: u32, pub file: u64, pub off: u64, pu
 
 // ---- plain memory ----
 
-@overflow(wrap) @inline(always)
-pub fn ram32(m: M, p: u32) -> u32 {
-    let i = p & 0x1F_FFFC
-    m.ram[i].to_u32() | (m.ram[i | 1].to_u32() << 8) | (m.ram[i | 2].to_u32() << 16) | (m.ram[i | 3].to_u32() << 24)
-}
+@inline(always)
+pub fn ram32(m: M, p: u32) -> u32 { m.ram[(p >> 2) & 0x7_FFFF] }
 
-@overflow(wrap) @inline(always)
-pub fn ram_w32(mut m: M, p: u32, v: u32) {
-    let i = p & 0x1F_FFFC
-    m.ram[i] = v.to_u8()
-    m.ram[i | 1] = (v >> 8).to_u8()
-    m.ram[i | 2] = (v >> 16).to_u8()
-    m.ram[i | 3] = (v >> 24).to_u8()
-}
+@inline(always)
+pub fn ram_w32(mut m: M, p: u32, v: u32) { m.ram[(p >> 2) & 0x7_FFFF] = v }
 
+@inline(always)
+pub fn bios32(m: M, p: u32) -> u32 { m.bios[(p >> 2) & 0x1_FFFF] }
+
+/// `old` with `n` bytes (1, 2 or 4) at address `p` replaced.
 @overflow(wrap) @inline(always)
-pub fn bios32(m: M, p: u32) -> u32 {
-    let i = p & 0x7_FFFC
-    m.bios[i].to_u32() | (m.bios[i | 1].to_u32() << 8) | (m.bios[i | 2].to_u32() << 16) | (m.bios[i | 3].to_u32() << 24)
+pub fn put(old: u32, p: u32, v: u32, n: u32) -> u32 {
+    if n == 4 { return v }
+    let s = (p & 3) * 8
+    let k: u32 = if n == 1 { 0xFF } else { 0xFFFF }
+    (old & ~(k << s)) | ((v & k) << s)
 }
 
 /// Everything that isn't main RAM. `p` is a physical address, `n` the size in bytes.
 @overflow(wrap) @inline(never)
 pub fn slow_rd(mut m: M, p: u32, n: u32) -> u32 {
-    if (p >> 10) == 0x7E000 {
-        let i = p & 0x3FC
-        let w = m.scr[i].to_u32() | (m.scr[i | 1].to_u32() << 8) | (m.scr[i | 2].to_u32() << 16) | (m.scr[i | 3].to_u32() << 24)
-        return w >> ((p & 3) * 8)
-    }
-    if p >= 0x1FC0_0000 && p < 0x1FC8_0000 { return bios32(m, p) >> ((p & 3) * 8) }
-    if p >= 0x1F80_1000 && p < 0x1F80_2000 { return io_rd(mut m, p & 0xFFF, n) }
+    if (p >> 10) == 0x7E000 { return m.scr[(p >> 2) & 255] >> ((p & 3) * 8) }
+    if (p >> 12) == 0x1F801 { return io_rd(mut m, p & 0xFFF, n) }
+    if (p >> 19) == 0x3F8 { return bios32(m, p) >> ((p & 3) * 8) }
     0xFFFF_FFFF
 }
 
 @overflow(wrap) @inline(never)
 pub fn slow_wr(mut m: M, p: u32, v: u32, n: u32) {
-    if (p >> 10) == 0x7E000 {
-        for k in 0..n { m.scr[(p + k) & 0x3FF] = (v >> (k * 8)).to_u8() }
-    } else if p >= 0x1F80_1000 && p < 0x1F80_2000 { io_wr(mut m, p & 0xFFF, v, n) }
+    if (p >> 10) == 0x7E000 { m.scr[(p >> 2) & 255] = put(m.scr[(p >> 2) & 255], p, v, n) }
+    else if (p >> 12) == 0x1F801 { io_wr(mut m, p & 0xFFF, v, n) }
 }
 
 // ---- interrupts and events ----
@@ -424,10 +418,9 @@ fn dma_go(mut m: M, ch: u32) {
         4 => { for _ in 0..n {
             let t = m.staddr & 0x7_FFFC
             if (ctl & 1) != 0 {
-                for k in 0..4u32 { m.sram[t | k] = m.ram[(a & 0x1F_FFFC) | k] }
-            } else {
-                for k in 0..4u32 { m.ram[(a & 0x1F_FFFC) | k] = m.sram[t | k] }
-            }
+                let v = ram32(m, a)
+                for k in 0..4u32 { m.sram[t | k] = (v >> (k * 8)).to_u8() }
+            } else { ram_w32(mut m, a, m.sram[t].to_u32() | (m.sram[t | 1].to_u32() << 8) | (m.sram[t | 2].to_u32() << 16) | (m.sram[t | 3].to_u32() << 24)) }
             m.staddr = (m.staddr + 4) & 0x7_FFFF
             a += step
         } }

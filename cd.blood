@@ -248,12 +248,12 @@ pub fn cd_second(mut m: M) {
 
 /// The BIOS names its region at the end of its version text: A, E or J.
 fn bios_region(m: M) -> u8 {
-    for i in 0x7FF00..0x7FFF0u32 {
-        if m.bios[i] == 'S' && m.bios[i + 1] == 'y' && m.bios[i + 2] == 's' {
-            for k in i..(i + 48) {
-                if m.bios[k] == ' ' && m.bios[k + 1] == 'E' { return 'E' }
-                if m.bios[k] == ' ' && m.bios[k + 1] == 'J' { return 'I' }
-            }
+    for i in 0x1FFC0..0x1_FFFFu32 {
+        // " E" or " J", then the end of the text.
+        for s in [0u32, 8] {
+            let v = (m.bios[i] >> s) & 0xFF_FFFF
+            if v == 0x4520 { return 'E' }
+            if v == 0x4A20 { return 'I' }
         }
     }
     'A'
