@@ -318,6 +318,26 @@ priv fn Gte.average_depth(mut gte: Gte, sum: u32, factor: u32) {
     gte.data[AVERAGE_DEPTH] = gte.saturate(average >> 12, 0, 0xFFFF, FLAG_DEPTH).to_u32()
 }
 
+/// How a register keeps a number of 16 bits: with its sign, or with zeros above it. The others have all 32.
+@derive(Copy)
+pub enum Gte.Width { Signed16, Unsigned16, Whole }
+
+pub fn Gte.data_width(i: u32) -> Gte.Width {
+    match i {
+        // The third part of a vertex, and IR0 to IR3.
+        1 | 3 | 5 | 8 | 9 | 10 | 11 => .Signed16
+        // Depths.
+        7 | 16 | 17 | 18 | 19 => .Unsigned16
+        _ => .Whole
+    }
+}
+
+/// Is this data register only a value, so that using it has no other effect?
+pub fn Gte.is_plain(i: u32) -> bool { !(i is 15 | 28 | 29 | 31) }
+
+/// Does this control register hold a single number of 16 bits, read with its sign?
+pub fn Gte.is_short_control(i: u32) -> bool { i is 4 | 12 | 20 | 26 | 27 | 29 | 30 }
+
 @overflow(wrap)
 pub fn Gte.read_data(gte: Gte, i: u32) -> u32 {
     match i {
@@ -340,22 +360,21 @@ pub fn Gte.read_data(gte: Gte, i: u32) -> u32 {
 @overflow(wrap)
 pub fn Gte.write_data(mut gte: Gte, i: u32, v: u32) {
     match i {
-        // 16 bits with a sign: the third part of a vertex, and IR0 to IR3.
-        1 | 3 | 5 | 8 | 9 | 10 | 11 => { gte.data[i & 31] = v.to_i16().to_u32() }
-        // Depths have no sign.
-        7 | 16 | 17 | 18 | 19 => { gte.data[i & 31] = v & 0xFFFF }
         15 => gte.push_point(v)
         28 => { for k in 0..3u32 { gte.data[IR + 1 + k] = ((v >> (k * 5)) & 31) << 7 } }
-        _ => { gte.data[i & 31] = v }
+        _ => {
+            gte.data[i & 31] = match Gte.data_width(i) {
+                .Signed16 => v.to_i16().to_u32()
+                .Unsigned16 => v & 0xFFFF
+                .Whole => v
+            }
+        }
     }
 }
 
 pub fn Gte.read_control(gte: Gte, i: u32) -> u32 {
-    match i {
-        // Those with a single number of 16 bits.
-        4 | 12 | 20 | 26 | 27 | 29 | 30 => gte.control[i & 31].to_i16().to_u32()
-        _ => gte.control[i & 31]
-    }
+    let v = gte.control[i & 31]
+    if Gte.is_short_control(i) { v.to_i16().to_u32() } else { v }
 }
 
 pub fn Gte.write_control(mut gte: Gte, i: u32, v: u32) {

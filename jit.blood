@@ -352,9 +352,9 @@ priv fn has_template(op: u32) -> bool {
         mips.ADDI | mips.ADDIU | mips.ANDI | mips.ORI | mips.XORI | mips.LUI => true
         mips.SLT | mips.SLTU | mips.SLTI | mips.SLTIU => true
         mips.LB | mips.LH | mips.LW | mips.LBU | mips.LHU | mips.SB | mips.SH | mips.SW => true
-        mips.LWC2 | mips.SWC2 => is_plain(mips.rt(op))
+        mips.LWC2 | mips.SWC2 => Gte.is_plain(mips.rt(op))
         mips.COP2 => match mips.rs(op) {
-            mips.MF | mips.MT => is_plain(mips.rd(op))
+            mips.MF | mips.MT => Gte.is_plain(mips.rd(op))
             mips.CF => true
             mips.CT => mips.rd(op) != 31
             _ => false
@@ -362,9 +362,6 @@ priv fn has_template(op: u32) -> bool {
         _ => false
     }
 }
-
-/// Is this GTE data register only a value, so that using it has no other effect?
-priv fn is_plain(register: u32) -> bool { !(register is 15 | 28 | 29 | 31) }
 
 /// The effective address: a fixed place in RAM, or eax checked to be in RAM. `x` holds the other operand.
 @overflow(wrap)
@@ -390,20 +387,20 @@ priv fn Recompiler.access_memory(mut jit: Recompiler, op: u32, x: u32, code: u32
 }
 
 @overflow(wrap)
-priv fn Recompiler.add_cold_path(mut jit: Recompiler, c: ColdPath) {
-    jit.cold_paths[jit.cold_count & 63] = c
+priv fn Recompiler.add_cold_path(mut jit: Recompiler, path: ColdPath) {
+    jit.cold_paths[jit.cold_count & 63] = path
     jit.cold_count += 1
 }
 
 /// `eax` to a GTE data register, in the form the GTE keeps it.
 @overflow(wrap)
 priv fn Recompiler.store_gte(mut jit: Recompiler, g: u32) {
-    match g {
+    match Gte.data_width(g) {
         // movsx eax, ax
-        1 | 3 | 5 | 8 | 9 | 10 | 11 => jit.put([0x0F, 0xBF, 0xC0])
+        .Signed16 => jit.put([0x0F, 0xBF, 0xC0])
         // movzx eax, ax
-        7 | 16 | 17 | 18 | 19 => jit.put([0x0F, 0xB7, 0xC0])
-        _ => {}
+        .Unsigned16 => jit.put([0x0F, 0xB7, 0xC0])
+        .Whole => {}
     }
     jit.eax = NO_REGISTER
     jit.op_register(STORE, EAX, GTE_DATA_AT + g * 4)
@@ -523,10 +520,7 @@ priv fn Recompiler.translate(mut jit: Recompiler, op: u32, pc: u32, n: u32) {
                 jit.store_eax(rt)
             }
             mips.CF => {
-                let code = match rd {
-                    4 | 12 | 20 | 26 | 27 | 29 | 30 => LOAD_I16
-                    _ => LOAD
-                }
+                let code = if Gte.is_short_control(rd) { LOAD_I16 } else { LOAD }
                 jit.op_register(code, EAX, GTE_CONTROL_AT + rd * 4)
                 jit.store_eax(rt)
             }
@@ -639,16 +633,48 @@ priv fn translate_branch(mut m: Machine, op: u32, pc: u32, n: u32, from: u32) {
     } else { m.jit.finish(to, all) }
 }
 
+/// Not enough room for the largest possible block?
+@overflow(wrap)
+priv fn Recompiler.is_nearly_full(jit: Recompiler) -> bool {
+    let room: u64 = 0x4000
+    jit.cursor > HOT_SIZE - room || jit.cold_cursor > CODE_SIZE - room || jit.block_count == 16384
+}
+
+/// Start again with only the fixed code.
+priv fn Recompiler.forget_everything(mut jit: Recompiler) {
+    for i in 0..655360u32 { jit.table[i] = 0 }
+    jit.block_count = 0
+    jit.cursor = FIXED_CODE.len()
+    jit.cold_cursor = HOT_SIZE
+}
+
+/// Write the unlikely sides of the finished block, far away from it.
+@overflow(wrap)
+priv fn Recompiler.write_cold_paths(mut jit: Recompiler) {
+    let end = jit.cursor
+    jit.cursor = jit.cold_cursor
+    for i in 0..jit.cold_count {
+        let path = jit.cold_paths[i & 63]
+        jit.land(path.at)
+        if path.op != 0 {
+            // The scratchpad? lea edx, [rax - 0x1F800000]; cmp edx, 0x400
+            jit.put([0x8D, 0x90, 0, 0, 0x80, 0xE0, 0x81, 0xFA, 0, 4, 0, 0])
+            let elsewhere = jit.jump_to(JAE, 0)
+            jit.op_indexed(path.op, path.reg, EDX, SCRATCHPAD_AT)
+            jit.jump_to(JMP, path.back)
+            jit.land(elsewhere)
+        }
+        jit.leave(path.pc, path.n)
+    }
+    jit.cold_cursor = jit.cursor
+    jit.cursor = end
+}
+
 /// Make a block of the instructions from `cpu.pc` to the next branch, or to one that has to leave.
 @overflow(wrap)
 @inline(never)
 priv fn compile(mut m: Machine) {
-    if m.jit.cursor > HOT_SIZE - 0x4000 || m.jit.cold_cursor > CODE_SIZE - 0x4000 || m.jit.block_count == 16384 {
-        for i in 0..655360u32 { m.jit.table[i] = 0 }
-        m.jit.block_count = 0
-        m.jit.cursor = FIXED_CODE.len()
-        m.jit.cold_cursor = HOT_SIZE
-    }
+    if m.jit.is_nearly_full() { m.jit.forget_everything() }
     m.jit.cursor = (m.jit.cursor + 15) & ~15
     let start = m.jit.cursor
     let from = m.cpu.pc
@@ -682,23 +708,8 @@ priv fn compile(mut m: Machine) {
             break
         }
     }
-    let end = m.jit.cursor
-    m.jit.cursor = m.jit.cold_cursor
-    for i in 0..m.jit.cold_count {
-        let c = m.jit.cold_paths[i]
-        m.jit.land(c.at)
-        if c.op != 0 {
-            // The scratchpad? lea edx, [rax - 0x1F800000]; cmp edx, 0x400
-            m.jit.put([0x8D, 0x90, 0, 0, 0x80, 0xE0, 0x81, 0xFA, 0, 4, 0, 0])
-            let no = m.jit.jump_to(JAE, 0)
-            m.jit.op_indexed(c.op, c.reg, EDX, SCRATCHPAD_AT)
-            m.jit.jump_to(JMP, c.back)
-            m.jit.land(no)
-        }
-        m.jit.leave(c.pc, c.n)
-    }
-    m.jit.cold_cursor = m.jit.cursor
-    m.jit.cursor = end
+    m.jit.write_cold_paths()
+    // A branch has a delay slot.
     let words = n + 2
     m.jit.table[code_offset(from) >> 2] = start.to_u32()
     m.jit.blocks[m.jit.block_count] = Block { pc: from, n: words, sum: checksum(m, from, words) }
