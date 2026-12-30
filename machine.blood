@@ -126,7 +126,6 @@ pub struct M {
     pub venv: [i32; 24] = [0; 24]
     pub vph: [u32; 24] = [0; 24]
     pub vcnt: [u32; 24] = [0; 24]
-    pub vlast: [i32; 24] = [0; 24]
     pub vbuf: [i16; 768] = [0; 768]
     pub noise: u32 = 1
     pub noisec: u32 = 0
@@ -277,7 +276,8 @@ fn line_event(mut m: M, t: u64) {
     let pal = (m.dmode & 8) != 0
     m.ev[EV_LINE] = t + (if pal { 2168 } else { 2153 })
     if (m.tmode[1] & 0x100) != 0 { tmr_add(mut m, 1, 1) }
-    spu_run(mut m)
+    // Sound is made in batches, of about 45 samples.
+    if m.line % 16 == 0 { spu_run(mut m) }
     m.line += 1
     if m.line == (if pal { 256 } else { 240 }) {
         m.frames += 1
