@@ -169,6 +169,13 @@ priv fn stop(mut m: Machine) {
     m.events[EVENT_CD_SECTOR] = NEVER
 }
 
+/// Move to where the last "set location" pointed, if that hasn't happened yet.
+priv fn CdDrive.seek(mut cd: CdDrive) {
+    if cd.seek_target != NOWHERE { cd.position = cd.seek_target }
+    cd.seek_target = NOWHERE
+}
+
+/// Most commands just answer with the drive's status; the others return early.
 @overflow(wrap)
 pub fn CdDrive.run_command(mut m: Machine) {
     if m.cd.irq_flag != 0 {
@@ -179,99 +186,68 @@ pub fn CdDrive.run_command(mut m: Machine) {
     m.cd.parameter_count = 0
     let st = m.cd.status.to_u8()
     let disc = m.cd.track_count > 0
-    let lost = std.num.min(m.cd.position, m.cd.leadout)
     match m.cd.command {
-        0x02 => {
-            m.cd.seek_target = (unbcd(m.cd.parameters[0]) * 60 + unbcd(m.cd.parameters[1])) * 75 + unbcd(m.cd.parameters[2]) - 150
-            answer(mut m, 3, [st])
-        }
+        0x01 => {}
+        0x02 => { m.cd.seek_target = (unbcd(m.cd.parameters[0]) * 60 + unbcd(m.cd.parameters[1])) * 75 + unbcd(m.cd.parameters[2]) - 150 }
         0x03 => {
             let t = unbcd(m.cd.parameters[0])
             if n > 0 && t > 0 && t <= m.cd.track_count { m.cd.seek_target = m.cd.tracks[t - 1].start }
-            if m.cd.seek_target != NOWHERE { m.cd.position = m.cd.seek_target }
-            m.cd.seek_target = NOWHERE
+            m.cd.seek()
             m.cd.status = 0x82
+            st = 0x82
             m.schedule(EVENT_CD_SECTOR, SECTOR_CYCLES)
-            answer(mut m, 3, [0x82])
         }
         0x06 | 0x1B => {
-            if !disc {
-                answer(mut m, 5, [st | 1, 0x80])
-                return
-            }
-            if m.cd.seek_target != NOWHERE { m.cd.position = m.cd.seek_target }
-            m.cd.seek_target = NOWHERE
+            if !disc { return answer(mut m, 5, [st | 1, 0x80]) }
+            m.cd.seek()
             m.cd.status = 0x22
+            st = 0x22
             m.spu.cd_read = m.spu.cd_write
             m.schedule(EVENT_CD_SECTOR, sector_time(m))
-            answer(mut m, 3, [0x22])
         }
-        0x08 => {
+        0x07 | 0x12 | 0x1E => answer_later(mut m, 0, 50_000)
+        0x08 | 0x09 => {
             stop(mut m)
-            answer(mut m, 3, [st])
-            answer_later(mut m, 0, 50_000)
-        }
-        0x09 => {
-            stop(mut m)
-            answer(mut m, 3, [st])
             answer_later(mut m, 0, 50_000)
         }
         0x0A | 0x1C => {
             stop(mut m)
             m.cd.mode = 0x20
             m.cd.seek_target = NOWHERE
-            answer(mut m, 3, [st])
             answer_later(mut m, 0, 100_000)
         }
-        0x0B | 0x0C => {
-            m.cd.muted = m.cd.command == 0x0B
-            answer(mut m, 3, [st])
-        }
+        0x0B | 0x0C => { m.cd.muted = m.cd.command == 0x0B }
         0x0D => {
             m.cd.filter_file = m.cd.parameters[0].to_u32()
             m.cd.filter_channel = m.cd.parameters[1].to_u32()
-            answer(mut m, 3, [st])
         }
-        0x0E => {
-            m.cd.mode = m.cd.parameters[0].to_u32()
-            answer(mut m, 3, [st])
-        }
-        0x0F => answer(mut m, 3, [st, m.cd.mode.to_u8(), 0, m.cd.filter_file.to_u8(), m.cd.filter_channel.to_u8()])
+        0x0E => { m.cd.mode = m.cd.parameters[0].to_u32() }
+        0x0F => { return answer(mut m, 3, [st, m.cd.mode.to_u8(), 0, m.cd.filter_file.to_u8(), m.cd.filter_channel.to_u8()]) }
         0x10 => {
             let b: [u8; 8] = [0; 8]
             for i in 0..8u32 { b[i] = m.cd.data[12 + i] }
-            answer(mut m, 3, b)
+            return answer(mut m, 3, b)
         }
         0x11 => {
-            let b = disc_time(m, lost)
-            answer(mut m, 3, b)
+            let b = disc_time(m, std.num.min(m.cd.position, m.cd.leadout))
+            return answer(mut m, 3, b)
         }
-        0x13 => answer(mut m, 3, [st, 1, bcd(m.cd.track_count)])
+        0x13 => { return answer(mut m, 3, [st, 1, bcd(m.cd.track_count)]) }
         0x14 => {
             let t = unbcd(m.cd.parameters[0])
             let a = (if t == 0 || t > m.cd.track_count { m.cd.leadout } else { m.cd.tracks[t - 1].start }) + 150
-            answer(mut m, 3, [st, bcd(a / 4500), bcd(a / 75 % 60)])
+            return answer(mut m, 3, [st, bcd(a / 4500), bcd(a / 75 % 60)])
         }
         0x15 | 0x16 => {
             stop(mut m)
-            if m.cd.seek_target != NOWHERE { m.cd.position = m.cd.seek_target }
-            answer(mut m, 3, [st])
+            m.cd.seek()
             answer_later(mut m, 0, 60_000)
         }
-        0x19 => {
-            if m.cd.parameters[0] == 0x20 { answer(mut m, 3, [0x94, 0x09, 0x19, 0xC0]) } else { answer(mut m, 3, [st]) }
-        }
-        0x1A => {
-            answer(mut m, 3, [st])
-            answer_later(mut m, if disc { 1 } else { 2 }, 34_000)
-        }
-        0x07 | 0x12 | 0x1E => {
-            answer(mut m, 3, [st])
-            answer_later(mut m, 0, 50_000)
-        }
-        0x01 => answer(mut m, 3, [st])
-        _ => answer(mut m, 5, [st | 1, 0x40])
+        0x19 => { if m.cd.parameters[0] == 0x20 { return answer(mut m, 3, [0x94, 0x09, 0x19, 0xC0]) } }
+        0x1A => answer_later(mut m, if disc { 1 } else { 2 }, 34_000)
+        _ => { return answer(mut m, 5, [st | 1, 0x40]) }
     }
+    answer(mut m, 3, [st])
 }
 
 /// Track, index, and the position within the track and on the disc.
