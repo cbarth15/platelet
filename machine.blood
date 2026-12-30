@@ -33,6 +33,9 @@ pub struct Machine {
     pub next_event: u64
     /// When the current frame began.
     pub frame_start: u64
+    /// The processor's registers at some look at the GPU's status, and how often they were different since.
+    pub seen: [u32; 32]
+    pub looks: u32
     /// When each event is due, by its `EVENT_` number.
     pub events: [u64; 16]
     pub irq_status: u32
@@ -141,17 +144,32 @@ pub fn Machine.line_cycles(m: Machine) -> u32 { if (m.gpu.display_mode & 8) != 0
 @overflow(wrap)
 pub fn Machine.line_at(m: Machine, t: u64) -> u32 { (t - m.frame_start).to_u32() / m.line_cycles() }
 
-/// Come back at the start of scanline `n`, or earlier if that was planned.
 @overflow(wrap)
+priv fn Machine.line_start(m: Machine, n: u32) -> u64 { m.frame_start + (n * m.line_cycles()).to_u64() }
+
+/// Come back at the start of scanline `n`, or earlier if that was planned.
 pub fn Machine.plan_line(mut m: Machine, n: u32) {
-    m.events[EVENT_LINE] = std.num.min(m.events[EVENT_LINE], m.frame_start + (n * m.line_cycles()).to_u64())
+    m.events[EVENT_LINE] = std.num.min(m.events[EVENT_LINE], m.line_start(n))
     m.next_event = std.num.min(m.next_event, m.events[EVENT_LINE])
 }
 
-/// The program reads the GPU's status. It may be waiting for the next scanline.
+/// The program reads the GPU's status. It may be waiting for the next scanline, and surely waits for something if it
+/// comes back with the same registers: then let this line pass. That finds the loops that `Machine.skip_idle` can't,
+/// because they call functions. Some look a few times in each turn, so now and then remember another look.
+@overflow(wrap)
 pub fn Machine.look_at_gpu(mut m: Machine) -> u32 {
     let line = m.line_at(m.clock)
     if (m.gpu.display_mode & 0x20) == 0 { m.plan_line(line + 1) }
+    let same = true
+    for i in 0..32u32 { same = same && m.cpu.r[i] == m.seen[i] }
+    if same {
+        m.clock = std.num.max(m.clock, std.num.min(m.next_event, m.line_start(line + 1)))
+        m.looks = 0
+    } else { m.looks += 1 }
+    if m.looks > 4 {
+        m.seen = m.cpu.r
+        m.looks = 0
+    }
     m.gpu.status(line)
 }
 
