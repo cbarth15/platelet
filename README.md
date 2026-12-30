@@ -2,7 +2,7 @@
 
 **A simple, fast and small PlayStation emulator, written in [Blood](https://blood-lang.org).**
 
-The whole emulator is a single program of **under 160 KB**, recompiler included, and it runs PS1 software at
+The whole emulator is a single program of **about 165 KB**, recompiler included, and it runs PS1 software at
 thousands of frames per second on one CPU core.
 
 > **Simple code and speed come first here, and game compatibility pays for it.** Platelet leaves out hardware details
@@ -12,7 +12,7 @@ thousands of frames per second on one CPU core.
 
 ## The idea
 
-1. **Simple.** About 4,100 lines of Blood that are meant to be read, and no plugins, settings or menus: one command
+1. **Simple.** About 5,200 lines of Blood that are meant to be read, and no plugins, settings or menus: one command
    starts a game.
 2. **Fast.** When accuracy costs speed, speed wins.
 3. **Small.** Every feature has to earn its bytes.
@@ -20,12 +20,13 @@ thousands of frames per second on one CPU core.
 
 | Speed test | Frames per second | A real PlayStation |
 | --- | --- | --- |
-| 3D homebrew | 1920 | 60 |
-| Retail game, menu | 10563 | 60 |
-| Retail game, full-screen film | 4779 | 60 |
+| 3D homebrew | 1876 | 60 |
+| Retail game, menu | 10830 | 60 |
+| Retail game, full-screen film | 4860 | 60 |
 
 Measured without a window on one core of a Xeon E5-2697 v4 from 2016. Normal play runs at the usual speed; hold Tab
-to fast forward.
+to fast forward. The 3D homebrew gets fewer frames per second than in an earlier version, but each has more in it: in
+the same emulated time it now finishes 249 pictures instead of 170, 20% more of them per real second.
 
 ## Build and run
 
@@ -65,22 +66,23 @@ There is also support for game controllers, which hasn't been tried with a real 
 
 - The console is one zeroed block of memory (`machine.blood`), so the system only hands out the parts that a game uses.
 - `--opt s --lto full` builds for size, and leaves out whatever isn't used. A plain `blood build` makes a program
-  that's about 85 KB larger. The few loops that lost speed that way are written out as vectors.
+  that's about 80 KB larger. The few loops that lost speed that way are written out as vectors.
 - More than half of the program is Blood's runtime, and its code for text and files.
-- SDL2 is a shared library and isn't part of the 160 KB.
+- SDL2 is a shared library and isn't part of those 165 KB.
 
 ## Finding your way
 
 | Files | |
 | --- | --- |
-| `main`, `options`, `loading`, `window` | The program around the console: command line, files, picture, sound and controls |
+| `main`, `options`, `loading`, `window` | The program around the console: command line, files, picture, sound, keys |
 | `machine`, `bus` | The console as a whole, its events, and what is at which address |
 | `mips`, `cpu`, `jit`, `gte` | The processor: its instructions, interpreter, recompiler, and the coprocessor for 3D |
-| `gpu`, `mdec`, `spu` | Picture, films and sound |
+| `gpu`, `mdec`, `spu`, `adpcm` | Picture, films and sound |
 | `cd`, `sio`, `dma`, `timers` | The other devices |
 | `native`, `package` | All the C functions that Platelet can call |
 
 Each device is a struct in the file that works on it, and `Machine` holds them all.
+[docs/blood-style.md](docs/blood-style.md) says which habits came from which other Blood project.
 
 ## What was given up
 
@@ -98,7 +100,7 @@ differences in the picture.
 
     blood test
 
-checks the plain arithmetic and the command line.
+checks the arithmetic of the picture, film and disc code, and the command line.
 
     blood build platelet.bench.main --opt s --lto full -o platelet-bench
 

@@ -131,7 +131,7 @@ priv fn Sio.load_card(mut sio: Sio, path: std.path.OsPath) needs { std.sys.Fs } 
 /// Save the memory card if something changed. If that fails, it's tried again the next time.
 ///
 /// The old file stays until the new one is safely on the disk, so there is a whole card even after a power cut.
-/// (`std.sys.Fs.write_durable` does this too, and more, but it would make Platelet a tenth larger.)
+/// (`std.sys.Fs.write_durable` does this too, and more, but it would add about 14 KB.)
 pub fn Sio.save_card(mut sio: Sio, path: std.path.OsPath) needs { Sys, std.sys.Fs } {
     if !sio.card_changed { return }
     let target = follow_links(path)
