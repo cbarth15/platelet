@@ -135,8 +135,9 @@ priv fn start_program(mut m: Machine) {
 }
 
 /// Skip to the next event if the loop from `top` to the branch at `pc` only waits for something to change in
-/// memory. It may poll fixed addresses and count down a timeout, but its last test must depend on what it
-/// polled. A wrong guess costs little: the loop still runs once for every event, at least once a scanline.
+/// memory: it polls fixed addresses, and its last test depends on what it polled. From one turn to the next it
+/// may only carry a timeout, which goes up or down by one in a register or on the stack.
+/// A wrong guess costs little: the loop still runs once for every event.
 @overflow(wrap)
 @inline(never)
 pub fn Machine.skip_idle(mut m: Machine, pc: u32, top: u32, clock: u64) -> u64 {
@@ -153,12 +154,17 @@ pub fn Machine.skip_idle(mut m: Machine, pc: u32, top: u32, clock: u64) -> u64 {
         if o == 0 { w |= bit << ((op >> 11) & 31) } else if (o & 0x38) == 8 || (o & 0x38) == 32 { w |= bit << ((op >> 16) & 31) }
         p += 4
     }
+    // Registers that still have their value from the turn before, and those whose new value depends on their old one.
+    let before = w
+    let own: u32 = 0
     let v = m.cpu.r
     let good = true
     let hit = false
-    // The timeout: a word on the stack, or a register.
+    // The timeout: its register, its step, its place on the stack if it has one, and where it ends if it goes up.
+    let count: u32 = 0
+    let step: u32 = 0
     let slot: u32 = 0
-    let down: u32 = 0
+    let limit: u32 = 0
     p = top
     while p - top <= pc + 4 - top {
         let op = m.fetch(p)
@@ -169,13 +175,22 @@ pub fn Machine.skip_idle(mut m: Machine, pc: u32, top: u32, clock: u64) -> u64 {
         let from = ((poll >> rs) | (poll >> rt)) & 1
         let to: u32 = 0
         let k: u32 = 0
+        // Does the instruction read the register that it writes?
+        let same = false
         if o == 0 {
             if (op & 0x38) == 8 || (op & 0x38) == 16 || (op & 0x38) == 24 { return clock }
             to = (op >> 11) & 31
+            same = to == rs || to == rt
         } else if (o & 0x38) == 8 {
             to = rt
+            same = rs == rt
             from = (poll >> rs) & 1
-            if o == 9 && rs == rt && imm == 0xFFFF_FFFF { down = rt }
+            if o == 9 && (imm == 1 || imm == 0xFFFF_FFFF) && rs != 0 {
+                if count != 0 { return clock }
+                count = rt
+                step = imm
+            }
+            if o == 10 || o == 11 { limit = imm }
             if o == 15 {
                 v[rt] = op << 16
                 k = 1
@@ -198,7 +213,7 @@ pub fn Machine.skip_idle(mut m: Machine, pc: u32, top: u32, clock: u64) -> u64 {
                 from = 1
             }
         } else if o == 43 {
-            if rs != 29 { return clock }
+            if rs != 29 || rt != count || slot != 0 { return clock }
             slot = v[29] + imm
         } else if p == pc {
             hit = if o == 2 || (o == 4 && rs == rt) { good } else { from != 0 }
@@ -212,21 +227,25 @@ pub fn Machine.skip_idle(mut m: Machine, pc: u32, top: u32, clock: u64) -> u64 {
         } else { return clock }
         known = (known & ~(bit << to)) | (k << to) | 1
         poll = (poll & ~(bit << to) | (from << to)) & ~1
+        own = if same && (((before | own) >> to) & 1) != 0 { own | (bit << to) } else { own & ~(bit << to) }
+        before &= ~(bit << to)
         p += 4
     }
-    if !hit { return clock }
+    let timed = own != 0 || slot != 0
+    if !hit || (own & ~(bit << count)) != 0 || (timed && step == 1 && limit == 0) { return clock }
     m.cpu.busy_loops[(pc >> 2) & 63] = 0
     if m.next_event <= clock { return clock }
-    if down != 0 {
-        let n = ((m.next_event - clock) / (p - top).to_u64()).to_u32() * 2
-        if slot == 0 { m.cpu.r[down] = sooner(m.cpu.r[down], n) } else { m.write_ram(slot, sooner(m.read_ram(slot), n)) }
-    }
-    m.next_event
+    if !timed { return m.next_event }
+    // Stop just before the timeout, so that the loop itself sees the end.
+    let old = if slot == 0 { m.cpu.r[count] } else { m.read_ram(slot) }
+    let left = if step == 1 { limit - old - 1 } else { old - 2 }
+    if left > 0x7FFF_FFFF { return clock }
+    let cost = (p - top) / 2
+    let turns = std.num.min((m.next_event - clock).to_u32() / cost, left)
+    let now = old + turns * step
+    if slot == 0 { m.cpu.r[count] = now } else { m.write_ram(slot, now) }
+    if turns == left { clock + (turns * cost).to_u64() } else { m.next_event }
 }
-
-@overflow(wrap)
-@inline
-priv fn sooner(c: u32, n: u32) -> u32 { if c > n { c - n } else { std.num.min(c, 1) } }
 
 /// Can recompiled code take over here? Not in a delay slot, or with the cache isolated.
 @overflow(wrap)
