@@ -23,7 +23,7 @@ pub fn Dma.finish(mut m: Machine, channel: u32) {
     let icr = m.dma.registers[29]
     if (icr & (0x1_0000 << channel)) != 0 {
         m.dma.registers[29] |= 0x100_0000 << channel
-        if (icr & 0x80_0000) != 0 { m.raise(8) }
+        if (icr & 0x80_0000) != 0 { m.raise(IRQ_DMA) }
     }
 }
 

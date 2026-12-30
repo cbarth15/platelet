@@ -1,0 +1,147 @@
+/// The instruction set of the PlayStation's processor, a MIPS R3000A: names for the instructions, and their parts.
+namespace platelet.mips
+
+/// Which instruction `op` is, as one of the numbers below: its function code, or 0x40 more than its opcode.
+@inline(always)
+pub fn instruction(op: u32) -> u32 { if op >> 26 == 0 { op & 0x3F } else { 0x40 | (op >> 26) } }
+
+/// The first operand, which is also the base of an address.
+@inline(always)
+pub fn rs(op: u32) -> u32 { (op >> 21) & 31 }
+
+/// The second operand, or where the result of an instruction with an immediate goes.
+@inline(always)
+pub fn rt(op: u32) -> u32 { (op >> 16) & 31 }
+
+/// Where the result goes.
+@inline(always)
+pub fn rd(op: u32) -> u32 { (op >> 11) & 31 }
+
+@inline(always)
+pub fn shift(op: u32) -> u32 { (op >> 6) & 31 }
+
+/// The immediate operand, with its sign.
+@inline(always)
+pub fn immediate(op: u32) -> u32 { op.to_i16().to_u32() }
+
+/// The same for ANDI, ORI and XORI, which don't give it a sign.
+@inline(always)
+pub fn unsigned_immediate(op: u32) -> u32 { op & 0xFFFF }
+
+/// Where J and JAL go. `next` is the address of the delay slot, here and below.
+@inline(always)
+pub fn jump_target(op: u32, next: u32) -> u32 { (next & 0xF000_0000) | ((op & 0x3FF_FFFF) << 2) }
+
+/// Where a branch goes.
+@overflow(wrap)
+@inline(always)
+pub fn branch_target(op: u32, next: u32) -> u32 { next + (immediate(op) << 2) }
+
+/// True for ADDI to LUI.
+@inline(always)
+pub fn has_immediate(op: u32) -> bool { op >> 29 == 1 }
+
+/// True for LB to LWR.
+@inline(always)
+pub fn is_load(op: u32) -> bool { op >> 29 == 4 }
+
+/// True for work of the GTE. Its other instructions move registers.
+@inline(always)
+pub fn is_gte_command(op: u32) -> bool { op >> 25 == 0x25 }
+
+/// True for every jump and branch.
+@inline(always)
+pub fn is_branch(op: u32) -> bool {
+    let i = instruction(op)
+    (i >= REGIMM && i <= BGTZ) || i == JR || i == JALR
+}
+
+/// Does this jump or branch keep the address after its delay slot in `RA`? (JALR may keep it in any register.)
+@inline(always)
+pub fn links(op: u32) -> bool {
+    let i = instruction(op)
+    i == JAL || (i == REGIMM && (rt(op) & 0x1E) == 0x10)
+}
+
+// Instructions by their function code, and then by their opcode.
+pub const SLL: u32 = 0x00
+pub const SRL: u32 = 0x02
+pub const SRA: u32 = 0x03
+pub const SLLV: u32 = 0x04
+pub const SRLV: u32 = 0x06
+pub const SRAV: u32 = 0x07
+pub const JR: u32 = 0x08
+pub const JALR: u32 = 0x09
+pub const SYSCALL: u32 = 0x0C
+pub const BREAK: u32 = 0x0D
+pub const MFHI: u32 = 0x10
+pub const MTHI: u32 = 0x11
+pub const MFLO: u32 = 0x12
+pub const MTLO: u32 = 0x13
+pub const MULT: u32 = 0x18
+pub const MULTU: u32 = 0x19
+pub const DIV: u32 = 0x1A
+pub const DIVU: u32 = 0x1B
+pub const ADD: u32 = 0x20
+pub const ADDU: u32 = 0x21
+pub const SUB: u32 = 0x22
+pub const SUBU: u32 = 0x23
+pub const AND: u32 = 0x24
+pub const OR: u32 = 0x25
+pub const XOR: u32 = 0x26
+pub const NOR: u32 = 0x27
+pub const SLT: u32 = 0x2A
+pub const SLTU: u32 = 0x2B
+
+/// BLTZ, BGEZ, BLTZAL and BGEZAL: `rt` says which.
+pub const REGIMM: u32 = 0x41
+pub const J: u32 = 0x42
+pub const JAL: u32 = 0x43
+pub const BEQ: u32 = 0x44
+pub const BNE: u32 = 0x45
+pub const BLEZ: u32 = 0x46
+pub const BGTZ: u32 = 0x47
+pub const ADDI: u32 = 0x48
+pub const ADDIU: u32 = 0x49
+pub const SLTI: u32 = 0x4A
+pub const SLTIU: u32 = 0x4B
+pub const ANDI: u32 = 0x4C
+pub const ORI: u32 = 0x4D
+pub const XORI: u32 = 0x4E
+pub const LUI: u32 = 0x4F
+pub const COP0: u32 = 0x50
+/// The GTE.
+pub const COP2: u32 = 0x52
+pub const LB: u32 = 0x60
+pub const LH: u32 = 0x61
+pub const LWL: u32 = 0x62
+pub const LW: u32 = 0x63
+pub const LBU: u32 = 0x64
+pub const LHU: u32 = 0x65
+pub const LWR: u32 = 0x66
+pub const SB: u32 = 0x68
+pub const SH: u32 = 0x69
+pub const SWL: u32 = 0x6A
+pub const SW: u32 = 0x6B
+pub const SWR: u32 = 0x6E
+pub const LWC2: u32 = 0x72
+pub const SWC2: u32 = 0x7A
+/// Doesn't exist on the console: Platelet's own, see `patched_call`.
+pub const TRAP: u32 = 0x7F
+
+// What COP0 and COP2 do, in `rs`: move a register from or to the coprocessor. C stands for its control registers.
+pub const MF: u32 = 0
+pub const CF: u32 = 2
+pub const MT: u32 = 4
+pub const CT: u32 = 6
+/// Return from an exception.
+pub const RFE: u32 = 16
+
+// Registers with a special use.
+pub const A0: u32 = 4
+pub const T0: u32 = 8
+pub const T1: u32 = 9
+pub const GP: u32 = 28
+pub const SP: u32 = 29
+pub const FP: u32 = 30
+pub const RA: u32 = 31

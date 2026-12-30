@@ -82,7 +82,7 @@ priv fn answer(mut m: Machine, irq: u32, b: [u8]) {
         m.cd.response_len += 1
     }
     m.cd.irq_flag = irq
-    if (m.cd.irq_enable & irq) != 0 { m.raise(4) }
+    if (m.cd.irq_enable & irq) != 0 { m.raise(IRQ_CD) }
 }
 
 @overflow(wrap)

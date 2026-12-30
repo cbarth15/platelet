@@ -75,7 +75,7 @@ There is also support for game controllers, which hasn't been tried with a real 
 | --- | --- |
 | `main`, `options`, `loading`, `window` | The program around the console: command line, files, picture, sound and controls |
 | `machine`, `bus` | The console as a whole, its events, and what is at which address |
-| `cpu`, `jit`, `gte` | The processor: interpreter, recompiler, and the coprocessor for 3D |
+| `mips`, `cpu`, `jit`, `gte` | The processor: its instructions, interpreter, recompiler, and the coprocessor for 3D |
 | `gpu`, `mdec`, `spu` | Picture, films and sound |
 | `cd`, `sio`, `dma`, `timers` | The other devices |
 | `native`, `package` | All the C functions that Platelet can call |

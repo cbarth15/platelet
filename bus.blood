@@ -4,6 +4,12 @@ namespace platelet
 /// Where the BIOS starts in `Cpu.ram`.
 pub const BIOS_AT: u32 = 0x8_0000
 
+/// Address bits that are 0 for RAM, and nothing else that exists.
+pub const OUTSIDE_RAM: u32 = 0x1F80_0000
+
+@inline(always)
+pub fn is_ram(address: u32) -> bool { (address & OUTSIDE_RAM) == 0 }
+
 @inline(always)
 pub fn Machine.read_ram(m: Machine, p: u32) -> u32 { m.cpu.ram[(p >> 2) & 0x7_FFFF] }
 

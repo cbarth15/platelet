@@ -4,8 +4,11 @@
 /// arrays come last in their structs, because reaching past them takes longer instructions.
 namespace platelet
 
+/// The time of an event that isn't planned.
 pub const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
-pub const EVENT_LINE: u32 = 0
+
+// What can happen on its own, and when: see `Machine.events`.
+priv const EVENT_LINE: u32 = 0
 pub const EVENT_TIMER: u32 = 1
 pub const EVENT_CD_COMMAND: u32 = 2
 pub const EVENT_CD_ANSWER: u32 = 3
@@ -13,7 +16,16 @@ pub const EVENT_CD_SECTOR: u32 = 4
 pub const EVENT_SIO: u32 = 5
 /// Seven slots, one for each DMA channel's end.
 pub const EVENT_DMA: u32 = 6
-pub const EVENT_COUNT: u32 = 13
+priv const EVENT_COUNT: u32 = 13
+
+// The bits of `irq_status` and `irq_mask`.
+priv const IRQ_VBLANK: u32 = 1
+pub const IRQ_CD: u32 = 4
+pub const IRQ_DMA: u32 = 8
+/// The first timer's. The others follow.
+pub const IRQ_TIMER: u32 = 0x10
+priv const IRQ_SIO: u32 = 0x80
+pub const IRQ_SPU: u32 = 0x200
 
 /// The console lives in one block of zeroed memory, so an array costs nothing until it's used.
 @repr(C)
@@ -78,7 +90,7 @@ pub fn Tty.flush(mut tty: Tty) needs { std.sys.Stdio } {
 /// Switch on. Only what doesn't start as zero.
 pub fn Machine.reset(mut m: Machine) {
     m.cpu.pc = 0xBFC0_0000
-    m.cpu.status = 0x40_0000
+    m.cpu.status = BOOTING
     for i in 0..16u32 { m.events[i] = NEVER }
     m.events[EVENT_LINE] = 16 * 2153
     m.gpu.display_off = true
@@ -93,15 +105,17 @@ pub fn Machine.reset(mut m: Machine) {
 @inline(always)
 pub fn Machine.kick(mut m: Machine) { m.next_event = 0 }
 
-pub fn Machine.raise(mut m: Machine, bit: u32) {
-    m.irq_status |= bit
-    m.next_event = 0
+/// Ask for an interrupt, one of the `IRQ_` bits.
+pub fn Machine.raise(mut m: Machine, irq: u32) {
+    m.irq_status |= irq
+    m.kick()
 }
 
+/// Let an event happen after `delay` cycles.
 @overflow(wrap)
-pub fn Machine.schedule(mut m: Machine, slot: u32, delay: u64) {
-    m.events[slot & 15] = m.clock + delay
-    m.next_event = 0
+pub fn Machine.schedule(mut m: Machine, event: u32, delay: u64) {
+    m.events[event & 15] = m.clock + delay
+    m.kick()
 }
 
 @overflow(wrap)
@@ -120,21 +134,21 @@ pub fn Machine.run_events(mut m: Machine) needs { Sys } {
 
 /// Apart from the loop above, which would have no registers left.
 @inline(never)
-priv fn fire(mut m: Machine, i: u32, t: u64) needs { Sys } {
-    match i {
-        0 => reach_line(mut m, t)
-        1 => {
+priv fn fire(mut m: Machine, event: u32, t: u64) needs { Sys } {
+    match event {
+        EVENT_LINE => reach_line(mut m, t)
+        EVENT_TIMER => {
             for k in 0..3u32 { Timer.sync(mut m, k) }
             Timer.plan(mut m)
         }
-        2 => CdDrive.run_command(mut m)
-        3 => CdDrive.answer_again(mut m)
-        4 => CdDrive.next_sector(mut m, t)
-        5 => {
+        EVENT_CD_COMMAND => CdDrive.run_command(mut m)
+        EVENT_CD_ANSWER => CdDrive.answer_again(mut m)
+        EVENT_CD_SECTOR => CdDrive.next_sector(mut m, t)
+        EVENT_SIO => {
             m.sio.irq = true
-            m.raise(0x80)
+            m.raise(IRQ_SIO)
         }
-        _ => Dma.finish(mut m, i - EVENT_DMA)
+        _ => Dma.finish(mut m, event - EVENT_DMA)
     }
 }
 
@@ -184,7 +198,7 @@ priv fn reach_line(mut m: Machine, t: u64) {
     if line == picture {
         m.gpu.frames += 1
         m.frame_done = true
-        m.raise(1)
+        m.raise(IRQ_VBLANK)
     }
     if line >= all {
         m.frame_start = t

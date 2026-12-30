@@ -51,8 +51,8 @@ pub struct Block {
     pub sum: u32
 }
 
-/// The unlikely side of an instruction, placed after its block: come from the jump at `at`, do `op` in the scratchpad if
-/// the address is there, and go `back`. Otherwise leave, for the interpreter to go on at `pc`. `op` 0: only leave.
+/// The unlikely side of an instruction, placed after its block: come from the jump at `at`, do `op` in the scratchpad
+/// if the address is there, and go `back`. Otherwise leave, for the interpreter to go on at `pc`. `op` 0: only leave.
 @repr(C)
 @derive(Copy)
 pub struct ColdPath {
@@ -83,19 +83,65 @@ priv const EXIT_TIME: u64 = 20
 priv const EXIT_STEP: u64 = 24
 priv const EXIT_LOOP: u64 = 31
 priv const ENTER: u64 = 38
-priv const NO_REGISTER: u32 = 32
 priv const START: [u8; 74] = [
+    // EXIT_MISS: mov eax, 2
     0xB8, 2, 0, 0, 0,
-    // out: save r15d, restore registers
+    // All exits end here. mov [rbx + 12], r15d; pop r15, r14, r13, r12, rbp, rbx; ret
     0x44, 0x89, 0x7B, 12, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
+    // EXIT_TIME: xor eax, eax; jmp to the end
     0x31, 0xC0, 0xEB, 0xED,
+    // EXIT_STEP: mov eax, 1; jmp to the end
     0xB8, 1, 0, 0, 0, 0xEB, 0xE6,
+    // EXIT_LOOP: mov eax, 3; jmp to the end
     0xB8, 3, 0, 0, 0, 0xEB, 0xDF,
-    // enter
+    // ENTER: push rbx, rbp, r12, r13, r14, r15
     0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+    // lea rbx, [rdi + 128]; mov rbp, rsi; mov r14, rdx; mov r15d, [rbx + 12]
     0x48, 0x8D, 0x9F, 0x80, 0, 0, 0, 0x48, 0x89, 0xF5, 0x49, 0x89, 0xD6, 0x44, 0x8B, 0x7B, 12,
+    // mov eax, [rbp + rcx]; add rax, r14; jmp rax
     0x8B, 0x44, 0x0D, 0, 0x4C, 0x01, 0xF0, 0xFF, 0xE0
 ]
+/// What `Jit.enter` returns after the exits above.
+priv const LEFT_IN_TIME: u32 = 0
+priv const LEFT_FOR_STEP: u32 = 1
+priv const LEFT_FOR_MISS: u32 = 2
+/// For `Recompiler.eax`.
+priv const NO_REGISTER: u32 = 32
+
+// Registers of the x86-64 processor.
+priv const EAX: u32 = 0
+priv const ECX: u32 = 1
+priv const EDX: u32 = 2
+priv const R12D: u32 = 12
+priv const R13D: u32 = 13
+
+// Its instructions, those with two bytes in the order they have in memory. LOAD, STORE and SET are all `mov`: a
+// register from memory, memory from a register, and memory from a constant after the instruction.
+priv const LOAD: u32 = 0x8B
+priv const LOAD_I8: u32 = 0xBE0F
+priv const LOAD_U8: u32 = 0xB60F
+priv const LOAD_I16: u32 = 0xBF0F
+priv const LOAD_U16: u32 = 0xB70F
+priv const STORE: u32 = 0x89
+priv const STORE_8: u32 = 0x88
+priv const STORE_16: u32 = 0x8966
+priv const SET: u32 = 0xC7
+priv const JMP: u32 = 0xE9
+priv const JAE: u32 = 0x830F
+priv const JE: u32 = 0x840F
+priv const JNE: u32 = 0x850F
+priv const JBE: u32 = 0x860F
+priv const JS: u32 = 0x880F
+priv const JNS: u32 = 0x890F
+priv const JLE: u32 = 0x8E0F
+priv const JG: u32 = 0x8F0F
+
+// What `op_eax` can do with a constant.
+priv const EAX_ADD: u32 = 0
+priv const EAX_OR: u32 = 1
+priv const EAX_AND: u32 = 4
+priv const EAX_XOR: u32 = 6
+priv const EAX_COMPARE: u32 = 7
 
 @overflow(wrap)
 pub fn Recompiler.start(mut jit: Recompiler) needs { Sys } {
@@ -114,13 +160,13 @@ priv fn Recompiler.forget(mut jit: Recompiler, pc: u32) { jit.table[code_offset(
 pub fn Machine.run_recompiled(mut m: Machine) needs { Jit } {
     let left = std.num.min(m.next_event - m.clock, 0x1000_0000).to_i32()
     m.cpu.cycles_left = left
-    let why: u32 = 0
+    let why = LEFT_IN_TIME
     while true {
         why = Jit.enter(m.jit.base + ENTER, mut m.cpu, m.jit.table, m.jit.base, code_offset(m.cpu.pc))
         // GTE commands are frequent enough to go straight there and back.
-        if why != 1 { break }
+        if why != LEFT_FOR_STEP { break }
         let op = m.fetch(m.cpu.pc)
-        if (op >> 25) != 0x25 { break }
+        if !mips.is_gte_command(op) { break }
         m.cpu.gte.run(op)
         m.cpu.pc += 4
         m.cpu.cycles_left -= 2
@@ -128,12 +174,13 @@ pub fn Machine.run_recompiled(mut m: Machine) needs { Jit } {
     }
     m.clock += (left - m.cpu.cycles_left).to_u64()
     match why {
-        0 => {}
-        1 => m.interpret(1)
-        2 => compile(mut m)
+        LEFT_IN_TIME => {}
+        LEFT_FOR_STEP => m.interpret(1)
+        LEFT_FOR_MISS => compile(mut m)
         _ => {
+            // Perhaps a waiting loop. If it isn't, it gets a block that doesn't ask again.
             m.clock = m.skip_idle(m.cpu.loop_branch, m.cpu.pc, m.clock)
-            if m.cpu.busy_loops[(m.cpu.loop_branch >> 2) & 63] == m.cpu.loop_branch { m.jit.forget(m.cpu.loop_block) }
+            if m.cpu.is_busy_loop(m.cpu.loop_branch) { m.jit.forget(m.cpu.loop_block) }
         }
     }
 }
@@ -183,7 +230,7 @@ priv fn Recompiler.op_constant(mut jit: Recompiler, op: u32, v: u32) {
     jit.put_bytes(v, 4)
 }
 
-/// Opcode with a register and [rbx + d].
+/// Opcode with a register and [rbx + d]. For some opcodes, the number of the register is a part of the opcode instead.
 @overflow(wrap)
 @inline(never)
 priv fn Recompiler.op_register(mut jit: Recompiler, op: u32, reg: u32, d: u32) {
@@ -195,7 +242,7 @@ priv fn Recompiler.op_register(mut jit: Recompiler, op: u32, reg: u32, d: u32) {
 
 /// Store a constant at [rbx + d].
 priv fn Recompiler.store_constant(mut jit: Recompiler, d: u32, v: u32) {
-    jit.op_register(0xC7, 0, d)
+    jit.op_register(SET, 0, d)
     jit.put_bytes(v, 4)
 }
 
@@ -218,11 +265,13 @@ priv fn Recompiler.is_known(jit: Recompiler, g: u32) -> bool { ((jit.known >> g)
 /// Load a PlayStation register into eax, ecx, r12d or r13d.
 @overflow(wrap)
 priv fn Recompiler.load_register(mut jit: Recompiler, x: u32, g: u32) {
-    if x == 0 {
+    if x == EAX {
         if jit.eax == g { return }
         jit.eax = g
     }
-    if jit.is_known(g) && x < 8 { jit.op_constant(0xB8 | x, jit.values[g & 31]) } else { jit.op_register(0x8B, x, register_offset(g)) }
+    // mov x, constant
+    if jit.is_known(g) && x < 8 { jit.op_constant(0xB8 | x, jit.values[g & 31]) }
+    else { jit.op_register(LOAD, x, register_offset(g)) }
 }
 
 /// eax is the new value of a PlayStation register.
@@ -230,7 +279,7 @@ priv fn Recompiler.load_register(mut jit: Recompiler, x: u32, g: u32) {
 priv fn Recompiler.store_eax(mut jit: Recompiler, g: u32) {
     jit.eax = NO_REGISTER
     if g != 0 {
-        jit.op_register(0x89, 0, register_offset(g))
+        jit.op_register(STORE, EAX, register_offset(g))
         jit.eax = g
         jit.known &= ~(1u32 << g)
     }
@@ -246,11 +295,11 @@ priv fn Recompiler.store_known(mut jit: Recompiler, g: u32, v: u32) {
     jit.values[g & 31] = v
 }
 
-/// eax op= immediate: 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp.
+/// Do one of the `EAX_` operations with eax and a constant.
 @overflow(wrap)
 priv fn Recompiler.op_eax(mut jit: Recompiler, op: u32, v: u32) { jit.op_constant(0x05 | (op << 3), v) }
 
-/// Jump (`op` 0xE9) or branch (0x0F8x, bytes swapped) to an offset in the code; returns where the distance is.
+/// Jump to an offset in the code, always or on a condition; returns where the distance is.
 @overflow(wrap)
 priv fn Recompiler.jump_to(mut jit: Recompiler, op: u32, to: u64) -> u64 {
     jit.opcode(op)
@@ -269,13 +318,16 @@ priv fn Recompiler.land(mut jit: Recompiler, at: u64) {
 
 /// Take the time of `n` instructions.
 @overflow(wrap)
-priv fn Recompiler.spend(mut jit: Recompiler, n: u32) { jit.put_bytes(0xEF_8341 | (n << 25), 4) }
+priv fn Recompiler.spend(mut jit: Recompiler, n: u32) {
+    // sub r15d, n * 2
+    jit.put_bytes(0xEF_8341 | (n << 25), 4)
+}
 
 /// Leave the block and let the interpreter do the instruction at `pc`.
 priv fn Recompiler.leave(mut jit: Recompiler, pc: u32, n: u32) {
     jit.store_constant(PC_AT, pc)
     jit.spend(n)
-    let _ = jit.jump_to(0xE9, EXIT_STEP)
+    let _ = jit.jump_to(JMP, EXIT_STEP)
 }
 
 /// Continue at a fixed address after `n` instructions.
@@ -283,50 +335,57 @@ priv fn Recompiler.leave(mut jit: Recompiler, pc: u32, n: u32) {
 priv fn Recompiler.finish(mut jit: Recompiler, to: u32, n: u32) {
     jit.store_constant(PC_AT, to)
     jit.spend(n)
-    jit.jump_to(0x8E0F, EXIT_TIME)
+    jit.jump_to(JLE, EXIT_TIME)
+    // mov eax, [rbp + offset]; add rax, r14; jmp rax
     jit.op_constant(0x858B, code_offset(to))
     jit.put([0x4C, 0x01, 0xF0, 0xFF, 0xE0])
 }
 
 // ---- instructions ----
 
-/// Is there a template for this instruction?
-@overflow(wrap)
+/// Is there a template for this instruction? Branches have their own.
 priv fn has_template(op: u32) -> bool {
-    let o = op >> 26
-    let g = (op >> 16) & 31
-    let odd = g == 15 || g == 28 || g == 29 || g == 31
-    match o {
-        0 => ((0x0CFF_0F0F_00DDu64 >> (op & 63)) & 1) != 0
-        18 => {
-            let r = (op >> 11) & 31
-            let how = (op >> 21) & 31
-            if how == 0 || how == 4 { r != 15 && r != 28 && r != 29 && r != 31 } else { how == 2 || (how == 6 && r != 31) }
+    match mips.instruction(op) {
+        mips.SLL | mips.SRL | mips.SRA | mips.SLLV | mips.SRLV | mips.SRAV => true
+        mips.MFHI | mips.MTHI | mips.MFLO | mips.MTLO | mips.MULT | mips.MULTU | mips.DIV | mips.DIVU => true
+        mips.ADD | mips.ADDU | mips.SUB | mips.SUBU | mips.AND | mips.OR | mips.XOR | mips.NOR => true
+        mips.ADDI | mips.ADDIU | mips.ANDI | mips.ORI | mips.XORI | mips.LUI => true
+        mips.SLT | mips.SLTU | mips.SLTI | mips.SLTIU => true
+        mips.LB | mips.LH | mips.LW | mips.LBU | mips.LHU | mips.SB | mips.SH | mips.SW => true
+        mips.LWC2 | mips.SWC2 => is_plain(mips.rt(op))
+        mips.COP2 => match mips.rs(op) {
+            mips.MF | mips.MT => is_plain(mips.rd(op))
+            mips.CF => true
+            mips.CT => mips.rd(op) != 31
+            _ => false
         }
-        50 | 58 => !odd
-        _ => ((0x0B3B_0000_FF00u64 >> o) & 1) != 0
+        _ => false
     }
 }
+
+/// Is this GTE data register only a value, so that using it has no other effect?
+priv fn is_plain(register: u32) -> bool { register != 15 && register != 28 && register != 29 && register != 31 }
 
 /// The effective address: a fixed place in RAM, or eax checked to be in RAM. `x` holds the other operand.
 @overflow(wrap)
 priv fn Recompiler.access_memory(mut jit: Recompiler, op: u32, x: u32, code: u32, pc: u32, n: u32) {
-    let rs = (op >> 21) & 31
-    let imm = op.to_i16().to_u32()
+    let rs = mips.rs(op)
+    let imm = mips.immediate(op)
     if jit.is_known(rs) {
-        let a = jit.values[rs] + imm
-        if (a & 0x1F80_0000) == 0 {
-            jit.op_register(code, x, RAM_AT + (a & 0x1F_FFFF))
+        let address = jit.values[rs] + imm
+        if is_ram(address) {
+            jit.op_register(code, x, RAM_AT + (address & 0x1F_FFFF))
             return
         }
     }
-    jit.load_register(0, rs)
+    jit.load_register(EAX, rs)
     jit.eax = NO_REGISTER
-    if imm != 0 { jit.op_eax(0, imm) }
-    jit.op_constant(0xA9, 0x1F80_0000)
-    let at = jit.jump_to(0x850F, 0)
-    jit.op_eax(4, 0x1F_FFFF)
-    jit.op_indexed(code, x, 0, RAM_AT)
+    if imm != 0 { jit.op_eax(EAX_ADD, imm) }
+    // test eax, OUTSIDE_RAM
+    jit.op_constant(0xA9, OUTSIDE_RAM)
+    let at = jit.jump_to(JNE, 0)
+    jit.op_eax(EAX_AND, 0x1F_FFFF)
+    jit.op_indexed(code, x, EAX, RAM_AT)
     jit.add_cold_path(ColdPath { at, back: jit.cursor, op: code, reg: x, pc, n })
 }
 
@@ -340,191 +399,247 @@ priv fn Recompiler.add_cold_path(mut jit: Recompiler, c: ColdPath) {
 @overflow(wrap)
 priv fn Recompiler.store_gte(mut jit: Recompiler, g: u32) {
     match g {
+        // movsx eax, ax
         1 | 3 | 5 | 8 | 9 | 10 | 11 => jit.put([0x0F, 0xBF, 0xC0])
+        // movzx eax, ax
         7 | 16 | 17 | 18 | 19 => jit.put([0x0F, 0xB7, 0xC0])
         _ => {}
     }
     jit.eax = NO_REGISTER
-    jit.op_register(0x89, 0, GTE_DATA_AT + g * 4)
+    jit.op_register(STORE, EAX, GTE_DATA_AT + g * 4)
 }
 
 /// Translate one instruction that isn't a branch. If it can't go on, the interpreter continues at `pc`, after `n`.
 @overflow(wrap)
 priv fn Recompiler.translate(mut jit: Recompiler, op: u32, pc: u32, n: u32) {
-    let rs = (op >> 21) & 31
-    let rt = (op >> 16) & 31
-    let rd = (op >> 11) & 31
-    let imm = op.to_i16().to_u32()
-    let f = op & 63
-    let o = op >> 26
-    match (if o == 0 { 64 | f } else { o }) {
-        64 | 66 | 67 => {
+    let rs = mips.rs(op)
+    let rt = mips.rt(op)
+    let rd = mips.rd(op)
+    let imm = mips.immediate(op)
+    let instruction = mips.instruction(op)
+    match instruction {
+        mips.SLL | mips.SRL | mips.SRA => {
             if rd == 0 { return }
-            jit.load_register(0, rt)
-            if ((op >> 6) & 31) != 0 { jit.put_bytes(0xE0C1 | (if f == 0 { 0 } else if f == 2 { 0x800 } else { 0x1800 }) | ((op << 10) & 0x1F_0000), 3) }
+            jit.load_register(EAX, rt)
+            if mips.shift(op) != 0 { jit.put_bytes(0xE0C1 | shift_kind(instruction) | (mips.shift(op) << 16), 3) }
             jit.store_eax(rd)
         }
-        68 | 70 | 71 => {
-            jit.load_register(1, rs)
-            jit.load_register(0, rt)
-            jit.put_bytes(0xE0D3 | (if f == 4 { 0 } else if f == 6 { 0x800 } else { 0x1800 }), 2)
+        mips.SLLV | mips.SRLV | mips.SRAV => {
+            jit.load_register(ECX, rs)
+            jit.load_register(EAX, rt)
+            jit.put_bytes(0xE0D3 | shift_kind(instruction), 2)
             jit.store_eax(rd)
         }
-        80 | 82 => {
-            jit.op_register(0x8B, 0, if f == 16 { HI_AT } else { LO_AT })
+        mips.MFHI | mips.MFLO => {
+            jit.op_register(LOAD, EAX, if instruction == mips.MFHI { HI_AT } else { LO_AT })
             jit.store_eax(rd)
         }
-        81 | 83 => {
-            jit.load_register(0, rs)
-            jit.op_register(0x89, 0, if f == 17 { HI_AT } else { LO_AT })
+        mips.MTHI | mips.MTLO => {
+            jit.load_register(EAX, rs)
+            jit.op_register(STORE, EAX, if instruction == mips.MTHI { HI_AT } else { LO_AT })
         }
-        88 | 89 => {
-            jit.load_register(0, rs)
-            jit.op_register(0xF7, if f == 24 { 5 } else { 4 }, register_offset(rt))
+        mips.MULT | mips.MULTU => {
+            jit.load_register(EAX, rs)
+            // imul or mul, with the result in edx and eax.
+            jit.op_register(0xF7, if instruction == mips.MULT { 5 } else { 4 }, register_offset(rt))
             jit.store_hi_lo()
         }
-        90 | 91 => {
-            jit.load_register(1, rt)
-            jit.load_register(0, rs)
-            // Dividing by 0 or -1 is left to the interpreter.
+        mips.DIV | mips.DIVU => {
+            jit.load_register(ECX, rt)
+            jit.load_register(EAX, rs)
+            // Dividing by 0 or -1 is left to the interpreter: lea edx, [rcx + 1]; cmp edx, 1
             jit.put([0x8D, 0x51, 0x01, 0x83, 0xFA, 0x01])
-            let at = jit.jump_to(0x860F, 0)
+            let at = jit.jump_to(JBE, 0)
             jit.add_cold_path(ColdPath { at, back: 0, op: 0, reg: 0, pc, n })
-            if f == 26 { jit.put([0x99, 0xF7, 0xF9]) } else { jit.put([0x31, 0xD2, 0xF7, 0xF1]) }
+            // cdq; idiv ecx, or xor edx, edx; div ecx
+            if instruction == mips.DIV { jit.put([0x99, 0xF7, 0xF9]) } else { jit.put([0x31, 0xD2, 0xF7, 0xF1]) }
             jit.store_hi_lo()
         }
-        96 | 97 | 98 | 99 | 100 | 101 | 102 | 103 | 106 | 107 => {
+        mips.ADD | mips.ADDU | mips.AND | mips.OR | mips.XOR | mips.NOR => {
             if rd == 0 { return }
-            let (a, b) = if f != 34 && f != 35 && f < 40 && (rs == 0 || jit.eax == rt) { (rt, rs) } else { (rs, rt) }
-            jit.load_register(0, a)
-            if b != 0 || f > 39 {
-                let code: u32 = match f {
-                    32 | 33 => 0x03
-                    34 | 35 => 0x2B
-                    36 => 0x23
-                    38 => 0x33
-                    42 | 43 => 0x3B
+            // The order doesn't matter, so take the one that saves an instruction.
+            let (a, b) = if rs == 0 || jit.eax == rt { (rt, rs) } else { (rs, rt) }
+            jit.load_register(EAX, a)
+            if b != 0 {
+                let code: u32 = match instruction {
+                    mips.ADD | mips.ADDU => 0x03
+                    mips.AND => 0x23
+                    mips.XOR => 0x33
                     _ => 0x0B
                 }
-                jit.op_register(code, 0, register_offset(b))
-            } else if f == 36 { jit.op_eax(4, 0) }
-            if f == 39 { jit.put_bytes(0xD0F7, 2) }
-            if f > 39 { jit.set_less(f == 42) }
+                jit.op_register(code, EAX, register_offset(b))
+            } else if instruction == mips.AND { jit.op_eax(EAX_AND, 0) }
+            // not eax
+            if instruction == mips.NOR { jit.put([0xF7, 0xD0]) }
             jit.store_eax(rd)
         }
-        8 | 9 => {
-            if jit.is_known(rs) { jit.store_known(rt, jit.values[rs] + imm) } else {
-                jit.load_register(0, rs)
-                if imm != 0 { jit.op_eax(0, imm) }
-                jit.store_eax(rt)
-            }
+        mips.SUB | mips.SUBU => {
+            if rd == 0 { return }
+            jit.load_register(EAX, rs)
+            if rt != 0 { jit.op_register(0x2B, EAX, register_offset(rt)) }
+            jit.store_eax(rd)
         }
-        10 | 11 => {
-            jit.load_register(0, rs)
-            jit.op_eax(7, imm)
-            jit.set_less(o == 10)
+        mips.SLT | mips.SLTU => {
+            if rd == 0 { return }
+            jit.load_register(EAX, rs)
+            // cmp eax, rt
+            jit.op_register(0x3B, EAX, register_offset(rt))
+            jit.set_less(instruction == mips.SLT)
+            jit.store_eax(rd)
+        }
+        mips.ADDI | mips.ADDIU => {
+            if jit.is_known(rs) {
+                jit.store_known(rt, jit.values[rs] + imm)
+                return
+            }
+            jit.load_register(EAX, rs)
+            if imm != 0 { jit.op_eax(EAX_ADD, imm) }
             jit.store_eax(rt)
         }
-        12 | 13 | 14 => {
-            if o == 13 && jit.is_known(rs) { jit.store_known(rt, jit.values[rs] | (op & 0xFFFF)) } else {
-                jit.load_register(0, rs)
-                jit.op_eax(if o == 12 { 4 } else if o == 13 { 1 } else { 6 }, op & 0xFFFF)
-                jit.store_eax(rt)
-            }
+        mips.SLTI | mips.SLTIU => {
+            jit.load_register(EAX, rs)
+            jit.op_eax(EAX_COMPARE, imm)
+            jit.set_less(instruction == mips.SLTI)
+            jit.store_eax(rt)
         }
-        15 => jit.store_known(rt, op << 16)
-        18 => match rs {
-            0 => {
-                jit.op_register(0x8B, 0, GTE_DATA_AT + rd * 4)
+        mips.ANDI | mips.ORI | mips.XORI => {
+            if instruction == mips.ORI && jit.is_known(rs) {
+                jit.store_known(rt, jit.values[rs] | mips.unsigned_immediate(op))
+                return
+            }
+            jit.load_register(EAX, rs)
+            let operation = match instruction {
+                mips.ANDI => EAX_AND
+                mips.ORI => EAX_OR
+                _ => EAX_XOR
+            }
+            jit.op_eax(operation, mips.unsigned_immediate(op))
+            jit.store_eax(rt)
+        }
+        mips.LUI => jit.store_known(rt, imm << 16)
+        mips.COP2 => match rs {
+            mips.MF => {
+                jit.op_register(LOAD, EAX, GTE_DATA_AT + rd * 4)
                 jit.store_eax(rt)
             }
-            2 => {
-                let short = rd == 4 || rd == 12 || rd == 20 || rd == 26 || rd == 27 || rd == 29 || rd == 30
-                jit.op_register(if short { 0xBF0F } else { 0x8B }, 0, GTE_CONTROL_AT + rd * 4)
+            mips.CF => {
+                let code = match rd {
+                    4 | 12 | 20 | 26 | 27 | 29 | 30 => LOAD_I16
+                    _ => LOAD
+                }
+                jit.op_register(code, EAX, GTE_CONTROL_AT + rd * 4)
                 jit.store_eax(rt)
             }
-            4 => {
-                jit.load_register(0, rt)
+            mips.MT => {
+                jit.load_register(EAX, rt)
                 jit.store_gte(rd)
             }
             _ => {
-                jit.load_register(0, rt)
-                jit.op_register(0x89, 0, GTE_CONTROL_AT + rd * 4)
+                jit.load_register(EAX, rt)
+                jit.op_register(STORE, EAX, GTE_CONTROL_AT + rd * 4)
             }
         }
-        32 | 33 | 35 | 36 | 37 | 50 => {
-            let code: u32 = match o {
-                32 => 0xBE0F
-                33 => 0xBF0F
-                36 => 0xB60F
-                37 => 0xB70F
-                _ => 0x8B
+        mips.LB | mips.LH | mips.LW | mips.LBU | mips.LHU | mips.LWC2 => {
+            let code = match instruction {
+                mips.LB => LOAD_I8
+                mips.LH => LOAD_I16
+                mips.LBU => LOAD_U8
+                mips.LHU => LOAD_U16
+                _ => LOAD
             }
-            jit.access_memory(op, 0, code, pc, n)
-            if o == 50 { jit.store_gte(rt) } else { jit.store_eax(rt) }
+            jit.access_memory(op, EAX, code, pc, n)
+            if instruction == mips.LWC2 { jit.store_gte(rt) } else { jit.store_eax(rt) }
         }
+        // SB, SH, SW and SWC2.
         _ => {
-            if o == 58 { jit.op_register(0x8B, 1, GTE_DATA_AT + rt * 4) } else if jit.eax == rt { jit.put_bytes(0xC189, 2) } else { jit.load_register(1, rt) }
-            jit.access_memory(op, 1, if o == 40 { 0x88 } else if o == 41 { 0x8966 } else { 0x89 }, pc, n)
+            if instruction == mips.SWC2 { jit.op_register(LOAD, ECX, GTE_DATA_AT + rt * 4) }
+            // mov ecx, eax
+            else if jit.eax == rt { jit.put([0x89, 0xC1]) }
+            else { jit.load_register(ECX, rt) }
+            let code = match instruction {
+                mips.SB => STORE_8
+                mips.SH => STORE_16
+                _ => STORE
+            }
+            jit.access_memory(op, ECX, code, pc, n)
         }
     }
 }
 
-priv fn Recompiler.store_hi_lo(mut jit: Recompiler) {
-    jit.eax = NO_REGISTER
-    jit.op_register(0x89, 0, LO_AT)
-    jit.op_register(0x89, 2, HI_AT)
+/// The bits of an x86 shift that make it shl, shr or sar.
+priv fn shift_kind(instruction: u32) -> u32 {
+    match instruction {
+        mips.SLL | mips.SLLV => 0
+        mips.SRL | mips.SRLV => 0x800
+        _ => 0x1800
+    }
 }
 
-/// eax = 1 if the last comparison said "less".
-priv fn Recompiler.set_less(mut jit: Recompiler, signed: bool) { jit.put([0x0F, if signed { 0x9C } else { 0x92 }, 0xC0, 0x0F, 0xB6, 0xC0]) }
+/// edx and eax are the new values of HI and LO.
+priv fn Recompiler.store_hi_lo(mut jit: Recompiler) {
+    jit.eax = NO_REGISTER
+    jit.op_register(STORE, EAX, LO_AT)
+    jit.op_register(STORE, EDX, HI_AT)
+}
+
+/// eax = 1 if the last comparison said "less", otherwise 0.
+priv fn Recompiler.set_less(mut jit: Recompiler, signed: bool) {
+    // setl al, or setb al; movzx eax, al
+    jit.put([0x0F, if signed { 0x9C } else { 0x92 }, 0xC0, 0x0F, 0xB6, 0xC0])
+}
 
 /// Translate a branch and its delay slot, after `n` instructions of the block that starts at `from`.
 @overflow(wrap)
 priv fn translate_branch(mut m: Machine, op: u32, pc: u32, n: u32, from: u32) {
-    let rs = (op >> 21) & 31
-    let rt = (op >> 16) & 31
-    let o = op >> 26
-    let next = m.fetch(pc + 4)
-    let to = if o == 2 || o == 3 { ((pc + 4) & 0xF000_0000) | ((op & 0x3FF_FFFF) << 2) } else { pc + 4 + (op.to_i16().to_u32() << 2) }
-    if o != 2 && o != 3 { m.jit.op_register(0x8B, 12, register_offset(rs)) }
-    if o == 4 || o == 5 { m.jit.op_register(0x8B, 13, register_offset(rt)) }
-    if o == 0 && (op & 1) != 0 { m.jit.store_known((op >> 11) & 31, pc + 8) }
-    if o == 3 || (o == 1 && (rt & 0x1E) == 0x10) { m.jit.store_known(31, pc + 8) }
+    let rs = mips.rs(op)
+    let rt = mips.rt(op)
+    let instruction = mips.instruction(op)
+    let is_jump = instruction == mips.J || instruction == mips.JAL
+    let compares = instruction == mips.BEQ || instruction == mips.BNE
+    let to = if is_jump { mips.jump_target(op, pc + 4) } else { mips.branch_target(op, pc + 4) }
+    if !is_jump { m.jit.op_register(LOAD, R12D, register_offset(rs)) }
+    if compares { m.jit.op_register(LOAD, R13D, register_offset(rt)) }
+    if instruction == mips.JALR { m.jit.store_known(mips.rd(op), pc + 8) }
+    if mips.links(op) { m.jit.store_known(mips.RA, pc + 8) }
     // If the delay slot can't finish, the interpreter starts again from the branch.
-    m.jit.translate(next, pc, n)
+    let delay_slot = m.fetch(pc + 4)
+    m.jit.translate(delay_slot, pc, n)
     let all = n + 2
-    if o == 0 {
-        m.jit.op_register(0x89, 12, PC_AT)
+    if instruction == mips.JR || instruction == mips.JALR {
+        m.jit.op_register(STORE, R12D, PC_AT)
         m.jit.spend(all)
-        m.jit.jump_to(0x8E0F, EXIT_TIME)
+        m.jit.jump_to(JLE, EXIT_TIME)
+        // Only for RAM can the table be read right here: test r12d, OUTSIDE_RAM
         m.jit.put([0x41, 0xF7, 0xC4, 0, 0, 0x80, 0x1F])
-        m.jit.jump_to(0x850F, EXIT_TIME)
+        m.jit.jump_to(JNE, EXIT_TIME)
+        // mov eax, r12d; and eax, 0x1FFFFC; mov eax, [rbp + rax]; add rax, r14; jmp rax
         m.jit.put([0x44, 0x89, 0xE0, 0x25, 0xFC, 0xFF, 0x1F, 0, 0x8B, 0x44, 0x05, 0, 0x4C, 0x01, 0xF0, 0xFF, 0xE0])
         return
     }
-    if o != 2 && o != 3 && !(o == 4 && rs == rt) {
-        if o < 6 && o != 1 { m.jit.put([0x45, 0x39, 0xEC]) } else { m.jit.put([0x45, 0x85, 0xE4]) }
-        let at = m.jit.jump_to(match o {
-            1 => if (rt & 1) != 0 { 0x890F } else { 0x880F }
-            4 => 0x840F
-            5 => 0x850F
-            6 => 0x8E0F
-            _ => 0x8F0F
+    if !is_jump && !(instruction == mips.BEQ && rs == rt) {
+        // cmp r12d, r13d, or test r12d, r12d
+        if compares { m.jit.put([0x45, 0x39, 0xEC]) } else { m.jit.put([0x45, 0x85, 0xE4]) }
+        let taken = m.jit.jump_to(match instruction {
+            mips.REGIMM => if (rt & 1) != 0 { JNS } else { JS }
+            mips.BEQ => JE
+            mips.BNE => JNE
+            mips.BLEZ => JLE
+            _ => JG
         }, 0)
         m.jit.finish(pc + 8, all)
-        m.jit.land(at)
+        m.jit.land(taken)
     }
-    if pc - to < 128 && m.cpu.busy_loops[(pc >> 2) & 63] != pc {
+    if pc - to < 128 && !m.cpu.is_busy_loop(pc) {
         // Perhaps a waiting loop: have it looked at.
         m.jit.store_constant(LOOP_BRANCH_AT, pc)
         m.jit.store_constant(LOOP_BLOCK_AT, from)
         m.jit.store_constant(PC_AT, to)
         m.jit.spend(all)
-        let _ = m.jit.jump_to(0xE9, EXIT_LOOP)
+        let _ = m.jit.jump_to(JMP, EXIT_LOOP)
     } else { m.jit.finish(to, all) }
 }
 
+/// Make a block of the instructions from `cpu.pc` to the next branch, or to one that has to leave.
 @overflow(wrap)
 @inline(never)
 priv fn compile(mut m: Machine) {
@@ -541,17 +656,17 @@ priv fn compile(mut m: Machine) {
     m.jit.known = 1
     m.jit.cold_count = 0
     // Code that was replaced without a flush is nearly always caught by its first word.
-    if code_offset(from) < 0x20_0000 {
+    if is_ram(from) {
+        // cmp [rbx + offset], constant
         m.jit.op_register(0x81, 7, RAM_AT + code_offset(from))
         m.jit.put_bytes(m.read_ram(from), 4)
-        let _ = m.jit.jump_to(0x850F, EXIT_MISS)
+        let _ = m.jit.jump_to(JNE, EXIT_MISS)
     }
     let pc = from
     let n: u32 = 0
     while true {
         let op = m.fetch(pc)
-        let o = op >> 26
-        if (o > 0 && o < 8) || (op & 0xFC00_003E) == 8 {
+        if mips.is_branch(op) {
             if has_template(m.fetch(pc + 4)) { translate_branch(mut m, op, pc, n, from) } else { m.jit.leave(pc, n) }
             break
         }
@@ -573,11 +688,11 @@ priv fn compile(mut m: Machine) {
         let c = m.jit.cold_paths[i]
         m.jit.land(c.at)
         if c.op != 0 {
-            // The scratchpad?
+            // The scratchpad? lea edx, [rax - 0x1F800000]; cmp edx, 0x400
             m.jit.put([0x8D, 0x90, 0, 0, 0x80, 0xE0, 0x81, 0xFA, 0, 4, 0, 0])
-            let no = m.jit.jump_to(0x830F, 0)
-            m.jit.op_indexed(c.op, c.reg, 2, SCRATCHPAD_AT)
-            m.jit.jump_to(0xE9, c.back)
+            let no = m.jit.jump_to(JAE, 0)
+            m.jit.op_indexed(c.op, c.reg, EDX, SCRATCHPAD_AT)
+            m.jit.jump_to(JMP, c.back)
             m.jit.land(no)
         }
         m.jit.leave(c.pc, c.n)

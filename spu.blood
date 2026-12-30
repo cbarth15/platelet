@@ -63,7 +63,7 @@ pub fn Spu.read(m: Machine, p: u32) -> u32 {
     match p {
         0x19C => m.spu.ended & 0xFFFF
         0x19E => m.spu.ended >> 16
-        0x1AE => (m.spu.registers[0xD5].to_u32() & 0x3F) | (if (m.irq_status & 0x200) != 0 { 0x40 } else { 0 })
+        0x1AE => (m.spu.registers[0xD5].to_u32() & 0x3F) | (if (m.irq_status & IRQ_SPU) != 0 { 0x40 } else { 0 })
         _ => m.spu.registers[(p >> 1) & 511].to_u32()
     }
 }
@@ -112,7 +112,7 @@ priv fn decode_samples(mut m: Machine, i: u32) {
     let a = m.spu.voices[i].address & 0x7_FFF0
     let head = m.spu.ram[a].to_u32()
     let flag = m.spu.ram[a | 1].to_u32()
-    if m.spu.may_interrupt() && ((m.spu.registers[0xD2].to_u32() << 3) & 0x7_FFF0) == a { m.raise(0x200) }
+    if m.spu.may_interrupt() && ((m.spu.registers[0xD2].to_u32() << 3) & 0x7_FFF0) == a { m.raise(IRQ_SPU) }
     let (s1, s2) = (m.spu.voices[i].samples[28].to_i32(), m.spu.voices[i].samples[27].to_i32())
     m.spu.voices[i].samples[0] = m.spu.voices[i].samples[28]
     for k in 0..28u32 {

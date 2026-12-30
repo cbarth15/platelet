@@ -34,7 +34,7 @@ pub fn Timer.sync(mut m: Machine, i: u32) {
     }
     let n = (m.clock - m.timers[i].synced_at) * 11 / rate
     m.timers[i].synced_at += n * rate / 11
-    if m.timers[i].count_on(n.to_u32()) { m.raise(0x10 << i) }
+    if m.timers[i].count_on(n.to_u32()) { m.raise(IRQ_TIMER << i) }
 }
 
 /// Count `n` further. True if that causes an interrupt.
