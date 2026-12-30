@@ -1,4 +1,5 @@
-/// The geometry coprocessor. Exact arithmetic, but the overflow flags of MAC1 to MAC3 are left out.
+/// The geometry coprocessor (GTE): turns, moves and lights the corners of 3D models. The arithmetic is exact, but the
+/// overflow flags of MAC1 to MAC3 are left out.
 namespace platelet
 
 /// The coprocessor's registers, as the console numbers them.
@@ -8,45 +9,114 @@ pub struct Gte {
     pub control: [u32; 32]
 }
 
-/// Element `i` of the 16-bit values packed from control register `base`.
+// Data registers. Vertices take two each, and the queues move along when something is added at their end.
+priv const COLOUR: u32 = 6
+priv const AVERAGE_DEPTH: u32 = 7
+/// IR0, a fraction, and IR1 to IR3, a vector: the input and output of most commands.
+priv const IR: u32 = 8
+priv const POINTS: u32 = 12
+priv const LAST_POINT: u32 = 14
+priv const DEPTHS: u32 = 16
+priv const LAST_DEPTH: u32 = 19
+priv const COLOURS: u32 = 20
+priv const LAST_COLOUR: u32 = 22
+/// MAC0 to MAC3: like IR, before they are cut to 16 bits.
+priv const MAC: u32 = 24
+
+// Control registers. Matrices take five, and vectors three.
+priv const ROTATION: u32 = 0
+priv const TRANSLATION: u32 = 5
+priv const LIGHTS: u32 = 8
+priv const AMBIENT_COLOUR: u32 = 13
+priv const LIGHT_COLOURS: u32 = 16
+priv const FAR_COLOUR: u32 = 21
+priv const CENTRE_X: u32 = 24
+priv const CENTRE_Y: u32 = 25
+priv const SCREEN_DISTANCE: u32 = 26
+priv const FOG_SLOPE: u32 = 27
+priv const FOG_BASE: u32 = 28
+priv const AVERAGE_OF_3: u32 = 29
+priv const AVERAGE_OF_4: u32 = 30
+priv const FLAGS: u32 = 31
+
+/// Instead of the place of a vector that a command doesn't add.
+priv const NOTHING: u32 = 32
+
+// Bits of `FLAGS`: which results didn't fit. The two bits below the first two are for the other parts of a vector.
+priv const FLAG_IR1: u32 = 0x100_0000
+priv const FLAG_RED: u32 = 0x20_0000
+priv const FLAG_DEPTH: u32 = 0x4_0000
+priv const FLAG_DIVISION: u32 = 0x2_0000
+priv const FLAG_MAC0_ABOVE: u32 = 0x1_0000
+priv const FLAG_MAC0_BELOW: u32 = 0x8000
+priv const FLAG_X: u32 = 0x4000
+priv const FLAG_Y: u32 = 0x2000
+priv const FLAG_IR0: u32 = 0x1000
+/// These set the highest bit too.
+priv const SERIOUS_FLAGS: u32 = 0x7F87_E000
+
+/// Two bits of each command: how far results are shifted, and the lowest value that IR1 to IR3 can get.
+@derive(Copy)
+priv struct Limits {
+    shift: i64
+    lowest: i64
+}
+
+/// What to do with the light on a vertex.
+@derive(Copy)
+priv enum Lighting { Plain, Tinted, TintedInFog }
+
+/// Control register `i`, with its sign.
+@inline(always)
+priv fn Gte.setting(gte: Gte, i: u32) -> i64 { gte.control[i & 31].to_i32().to_i64() }
+
+/// Element `i` of a matrix: two of them share a control register, from `matrix` on.
 @overflow(wrap)
 @inline(always)
-priv fn Gte.half(gte: Gte, base: u32, i: u32) -> i64 {
-    (gte.control[(base + (i >> 1)) & 31] >> ((i & 1) * 16)).to_i16().to_i64()
+priv fn Gte.element(gte: Gte, matrix: u32, i: u32) -> i64 {
+    (gte.control[(matrix + (i >> 1)) & 31] >> ((i & 1) * 16)).to_i16().to_i64()
 }
 
 @overflow(wrap)
 @inline(always)
-priv fn Gte.ir(gte: Gte, i: u32) -> i64 { gte.data[(8 + i) & 31].to_i32().to_i64() }
+priv fn Gte.ir(gte: Gte, i: u32) -> i64 { gte.data[(IR + i) & 31].to_i32().to_i64() }
 
+/// Cut `v` to a range, and set `flag` if it didn't fit.
 @overflow(wrap)
 @inline(always)
-priv fn Gte.saturate(mut gte: Gte, v: i64, lo: i64, hi: i64, bit: u32) -> i64 {
-    if v < lo {
-        gte.control[31] |= bit
-        lo
-    } else if v > hi {
-        gte.control[31] |= bit
-        hi
+priv fn Gte.saturate(mut gte: Gte, v: i64, lowest: i64, highest: i64, flag: u32) -> i64 {
+    if v < lowest {
+        gte.control[FLAGS] |= flag
+        lowest
+    } else if v > highest {
+        gte.control[FLAGS] |= flag
+        highest
     } else { v }
 }
 
-/// Store MACi and IRi (i is 1 to 3).
+/// Store a result in MACi and IRi, for `i` from 1 to 3.
 @overflow(wrap)
 @inline(always)
-priv fn Gte.set_mac(mut gte: Gte, i: u32, v: i64, sf: i64, lm: i64) {
-    let t = (v >> sf).to_i32().to_i64()
-    gte.data[(24 + i) & 31] = t.to_u32()
-    gte.data[(8 + i) & 31] = gte.saturate(t, lm, 0x7FFF, 0x200_0000 >> i).to_u32()
+priv fn Gte.set_result(mut gte: Gte, i: u32, v: i64, limits: Limits) {
+    let mac = (v >> limits.shift).to_i32().to_i64()
+    gte.data[(MAC + i) & 31] = mac.to_u32()
+    gte.data[(IR + i) & 31] = gte.saturate(mac, limits.lowest, 0x7FFF, FLAG_IR1 >> (i - 1)).to_u32()
 }
 
-/// Matrix at `mx` times a vector, plus the translation at `tr` (32 for none).
+priv fn Gte.set_mac0(mut gte: Gte, v: i64) {
+    if v > 0x7FFF_FFFF { gte.control[FLAGS] |= FLAG_MAC0_ABOVE }
+    if v < -0x8000_0000 { gte.control[FLAGS] |= FLAG_MAC0_BELOW }
+    gte.data[MAC] = v.to_u32()
+}
+
+/// A matrix times a vector, plus the vector at `plus` or `NOTHING`.
 @overflow(wrap)
 @inline(always)
-priv fn Gte.transform(mut gte: Gte, mx: u32, x: i64, y: i64, z: i64, tr: u32, sf: i64, lm: i64) {
+priv fn Gte.transform(mut gte: Gte, matrix: u32, x: i64, y: i64, z: i64, plus: u32, limits: Limits) {
     for i in 0..3u32 {
-        let t: i64 = if tr < 32 { gte.control[(tr + i) & 31].to_i32().to_i64() << 12 } else { 0 }
-        gte.set_mac(i + 1, t + gte.half(mx, i * 3) * x + gte.half(mx, i * 3 + 1) * y + gte.half(mx, i * 3 + 2) * z, sf, lm)
+        let start: i64 = if plus == NOTHING { 0 } else { gte.setting(plus + i) << 12 }
+        let (a, b, c) = (gte.element(matrix, i * 3), gte.element(matrix, i * 3 + 1), gte.element(matrix, i * 3 + 2))
+        gte.set_result(i + 1, start + a * x + b * y + c * z, limits)
     }
 }
 
@@ -54,191 +124,211 @@ priv fn Gte.transform(mut gte: Gte, mx: u32, x: i64, y: i64, z: i64, tr: u32, sf
 @inline(always)
 priv fn halves(v: u32) -> (i64, i64) { (v.to_i16().to_i64(), (v >> 16).to_i16().to_i64()) }
 
-/// Vector `n`: V0 to V2, or IR1 to IR3 for 3.
+/// Vertex `n`, or IR1 to IR3 for 3.
 @overflow(wrap)
 @inline(always)
-priv fn Gte.vector(gte: Gte, n: u32) -> (i64, i64, i64) {
+priv fn Gte.vertex(gte: Gte, n: u32) -> (i64, i64, i64) {
     if n == 3 { return (gte.ir(1), gte.ir(2), gte.ir(3)) }
     let (x, y) = halves(gte.data[(n * 2) & 31])
     (x, y, gte.data[(n * 2 + 1) & 31].to_i16().to_i64())
 }
 
-priv fn Gte.set_mac0(mut gte: Gte, v: i64) {
-    if v > 0x7FFF_FFFF { gte.control[31] |= 0x1_0000 }
-    if v < -0x8000_0000 { gte.control[31] |= 0x8000 }
-    gte.data[24] = v.to_u32()
+/// The console's own approximation of `distance / depth`, with 16 bits after the point.
+@overflow(wrap)
+priv fn divide_by_depth(distance: i64, depth: u32) -> i64 {
+    let shift = depth.leading_zeros() - 16
+    let d = depth << shift
+    let guess = std.num.max((0x4_0000 / ((d + 0x40) >> 7) + 1) / 2, 0x101)
+    let error = (0x200_0080 - d * guess) >> 8
+    let reciprocal = (0x80 + error * guess) >> 8
+    std.num.min(((distance << shift.to_i64()) * reciprocal.to_i64() + 0x8000) >> 16, 0x1_FFFF)
 }
 
+/// Move vertex `n` to where the camera sees it, and find its place on the screen. The last one also gets fog.
 @overflow(wrap)
-priv fn Gte.project(mut gte: Gte, n: u32, sf: i64, lm: i64, last: bool) {
-    let (x, y, z) = gte.vector(n)
-    let deep = (gte.control[7].to_i32().to_i64() << 12) + gte.half(0, 6) * x + gte.half(0, 7) * y + gte.half(0, 8) * z
-    let before = gte.control[31]
-    gte.transform(0, x, y, z, 5, sf, lm)
-    // Here the third flag goes by the depth itself, whatever the shift.
-    gte.control[31] = (gte.control[31] & ~0x40_0000) | (before & 0x40_0000)
-    let _ = gte.saturate(deep >> 12, -0x8000, 0x7FFF, 0x40_0000)
-    let sz = gte.saturate(deep >> 12, 0, 0xFFFF, 0x4_0000)
-    gte.data[16] = gte.data[17]
-    gte.data[17] = gte.data[18]
-    gte.data[18] = gte.data[19]
-    gte.data[19] = sz.to_u32()
-    let h = (gte.control[26] & 0xFFFF).to_i64()
-    let q: i64 = 0x1_FFFF
-    if h < sz * 2 {
-        // The console's own approximation of h / sz.
-        let k = sz.to_u32().leading_zeros() - 16
-        let d = sz.to_u32() << k
-        let u = std.num.max((0x4_0000 / ((d + 0x40) >> 7) + 1) / 2, 0x101)
-        let e = (0x200_0080 - d * u) >> 8
-        q = std.num.min(((h << k.to_i64()) * ((0x80 + e * u) >> 8).to_i64() + 0x8000) >> 16, 0x1_FFFF)
-    } else { gte.control[31] |= 0x2_0000 }
-    let sx = q * gte.ir(1) + gte.control[24].to_i32().to_i64()
-    let sy = q * gte.ir(2) + gte.control[25].to_i32().to_i64()
-    gte.set_mac0(sx)
-    gte.set_mac0(sy)
-    let px = gte.saturate(sx >> 16, -1024, 1023, 0x4000)
-    let py = gte.saturate(sy >> 16, -1024, 1023, 0x2000)
-    gte.data[12] = gte.data[13]
-    gte.data[13] = gte.data[14]
-    gte.data[14] = (px.to_u32() & 0xFFFF) | (py.to_u32() << 16)
-    if last {
-        let c = q * gte.control[27].to_i16().to_i64() + gte.control[28].to_i32().to_i64()
-        gte.set_mac0(c)
-        gte.data[8] = gte.saturate(c >> 12, 0, 0x1000, 0x1000).to_u32()
+priv fn Gte.project(mut gte: Gte, n: u32, limits: Limits, is_last: bool) {
+    let (x, y, z) = gte.vertex(n)
+    let (a, b, c) = (gte.element(ROTATION, 6), gte.element(ROTATION, 7), gte.element(ROTATION, 8))
+    let depth = ((gte.setting(TRANSLATION + 2) << 12) + a * x + b * y + c * z) >> 12
+    let before = gte.control[FLAGS]
+    gte.transform(ROTATION, x, y, z, TRANSLATION, limits)
+    // Here the flag for IR3 goes by the depth itself, whatever the shift.
+    let flag_ir3 = FLAG_IR1 >> 2
+    gte.control[FLAGS] = (gte.control[FLAGS] & ~flag_ir3) | (before & flag_ir3)
+    let _ = gte.saturate(depth, -0x8000, 0x7FFF, flag_ir3)
+    depth = gte.saturate(depth, 0, 0xFFFF, FLAG_DEPTH)
+    for i in DEPTHS..LAST_DEPTH { gte.data[i] = gte.data[i + 1] }
+    gte.data[LAST_DEPTH] = depth.to_u32()
+
+    let distance = (gte.control[SCREEN_DISTANCE] & 0xFFFF).to_i64()
+    let scale: i64 = 0x1_FFFF
+    if distance < depth * 2 { scale = divide_by_depth(distance, depth.to_u32()) }
+    else { gte.control[FLAGS] |= FLAG_DIVISION }
+    let screen_x = scale * gte.ir(1) + gte.setting(CENTRE_X)
+    let screen_y = scale * gte.ir(2) + gte.setting(CENTRE_Y)
+    gte.set_mac0(screen_x)
+    gte.set_mac0(screen_y)
+    screen_x = gte.saturate(screen_x >> 16, -1024, 1023, FLAG_X)
+    screen_y = gte.saturate(screen_y >> 16, -1024, 1023, FLAG_Y)
+    gte.push_point((screen_x.to_u32() & 0xFFFF) | (screen_y.to_u32() << 16))
+    if is_last {
+        let fog = scale * gte.setting(FOG_SLOPE).to_i16().to_i64() + gte.setting(FOG_BASE)
+        gte.set_mac0(fog)
+        gte.data[IR] = gte.saturate(fog >> 12, 0, 0x1000, FLAG_IR0).to_u32()
     }
 }
 
-/// Push MAC1 to MAC3 as a colour.
+priv fn Gte.push_point(mut gte: Gte, point: u32) {
+    for i in POINTS..LAST_POINT { gte.data[i] = gte.data[i + 1] }
+    gte.data[LAST_POINT] = point
+}
+
+/// Add MAC1 to MAC3 to the queue of colours. The highest byte comes from the colour register.
 @overflow(wrap)
-priv fn Gte.push_colour(mut gte: Gte) {
-    let c = gte.data[6] & 0xFF00_0000
+priv fn Gte.push_result(mut gte: Gte) {
+    let colour = gte.data[COLOUR] & 0xFF00_0000
     for i in 0..3u32 {
-        let v = gte.saturate(gte.data[25 + i].to_i32().to_i64() >> 4, 0, 255, 0x20_0000 >> i)
-        c |= v.to_u32() << (i * 8)
+        let mac = gte.data[MAC + 1 + i].to_i32().to_i64()
+        colour |= gte.saturate(mac >> 4, 0, 255, FLAG_RED >> i).to_u32() << (i * 8)
     }
-    gte.data[20] = gte.data[21]
-    gte.data[21] = gte.data[22]
-    gte.data[22] = c
+    for i in COLOURS..LAST_COLOUR { gte.data[i] = gte.data[i + 1] }
+    gte.data[LAST_COLOUR] = colour
 }
 
-/// Blend a colour towards the far colour by IR0.
+/// Blend a colour with the far one: IR0 says how much.
 @overflow(wrap)
-priv fn Gte.fog(mut gte: Gte, c: [i64; 3], sf: i64, lm: i64) {
-    let k = gte.ir(0)
+priv fn Gte.add_fog(mut gte: Gte, colour: [i64; 3], limits: Limits) {
+    let amount = gte.ir(0)
     for i in 0..3u32 {
-        let far = gte.control[21 + i].to_i32().to_i64() << 12
-        let d = gte.saturate(((far - c[i]) >> sf).to_i32().to_i64(), -0x8000, 0x7FFF, 0x100_0000 >> i)
-        gte.set_mac(i + 1, d * k + c[i], sf, lm)
+        let difference = ((gte.setting(FAR_COLOUR + i) << 12) - colour[i]) >> limits.shift
+        difference = gte.saturate(difference.to_i32().to_i64(), -0x8000, 0x7FFF, FLAG_IR1 >> i)
+        gte.set_result(i + 1, difference * amount + colour[i], limits)
     }
-    gte.push_colour()
+    gte.push_result()
 }
 
 /// The colour register times IR1 to IR3.
 @overflow(wrap)
-priv fn Gte.tint(gte: Gte) -> [i64; 3] {
-    let c: [i64; 3] = [0; 3]
-    for i in 0..3u32 { c[i] = (((gte.data[6] >> (i * 8)) & 0xFF).to_i64() * gte.ir(i + 1)) << 4 }
-    c
+priv fn Gte.tinted(gte: Gte) -> [i64; 3] {
+    let colour = gte.data[COLOUR]
+    let tinted: [i64; 3] = [0; 3]
+    for i in 0..3u32 { tinted[i] = (((colour >> (i * 8)) & 0xFF).to_i64() * gte.ir(i + 1)) << 4 }
+    tinted
 }
 
-/// Light one normal: `kind` 0 stops at the light colour, 1 tints it, 2 tints and fogs it.
+/// The light on something that faces along vertex `n`. For 3, IR1 to IR3 already say how much of each light it gets.
 @overflow(wrap)
-priv fn Gte.light(mut gte: Gte, n: u32, kind: u32, sf: i64, lm: i64) {
+priv fn Gte.light(mut gte: Gte, n: u32, lighting: Lighting, limits: Limits) {
     if n < 3 {
-        let (x, y, z) = gte.vector(n)
-        gte.transform(8, x, y, z, 32, sf, lm)
+        let (x, y, z) = gte.vertex(n)
+        gte.transform(LIGHTS, x, y, z, NOTHING, limits)
     }
-    let (x, y, z) = gte.vector(3)
-    gte.transform(16, x, y, z, 13, sf, lm)
-    if kind == 0 {
-        gte.push_colour()
-        return
+    let (x, y, z) = gte.vertex(3)
+    gte.transform(LIGHT_COLOURS, x, y, z, AMBIENT_COLOUR, limits)
+    if lighting is .TintedInFog { return gte.add_fog(gte.tinted(), limits) }
+    if lighting is .Tinted {
+        let colour = gte.tinted()
+        for i in 0..3u32 { gte.set_result(i + 1, colour[i], limits) }
     }
-    let c = gte.tint()
-    if kind == 2 { gte.fog(c, sf, lm) } else {
-        for i in 0..3u32 { gte.set_mac(i + 1, c[i], sf, lm) }
-        gte.push_colour()
-    }
+    gte.push_result()
 }
 
 @overflow(wrap)
-priv fn wide_rgb(c: u32) -> [i64; 3] {
+priv fn unpack_colour(c: u32) -> [i64; 3] {
     [(c & 0xFF).to_i64() << 16, ((c >> 8) & 0xFF).to_i64() << 16, ((c >> 16) & 0xFF).to_i64() << 16]
 }
 
+/// Run a command. The comments start with the names that Sony gave them.
 @overflow(wrap)
 @inline(never)
 pub fn Gte.run(mut gte: Gte, op: u32) {
-    gte.control[31] = 0
-    let sf: i64 = if (op & 0x8_0000) != 0 { 12 } else { 0 }
-    let lm: i64 = if (op & 0x400) != 0 { 0 } else { -0x8000 }
+    gte.control[FLAGS] = 0
+    let limits = Limits {
+        shift: if (op & 0x8_0000) != 0 { 12 } else { 0 }
+        lowest: if (op & 0x400) != 0 { 0 } else { -0x8000 }
+    }
     match op & 63 {
-        0x01 => gte.project(0, sf, lm, true)
-        0x30 => { for i in 0..3u32 { gte.project(i, sf, lm, i == 2) } }
+        // RTPS, RTPT: project one vertex, or all three.
+        0x01 => gte.project(0, limits, true)
+        0x30 => { for i in 0..3u32 { gte.project(i, limits, i == 2) } }
+        // NCLIP: the area of a triangle on the screen, negative if it's seen from behind.
         0x06 => {
-            let (ax, ay) = halves(gte.data[12])
-            let (bx, by) = halves(gte.data[13])
-            let (cx, cy) = halves(gte.data[14])
+            let (ax, ay) = halves(gte.data[POINTS])
+            let (bx, by) = halves(gte.data[POINTS + 1])
+            let (cx, cy) = halves(gte.data[POINTS + 2])
             gte.set_mac0(ax * by + bx * cy + cx * ay - ax * cy - bx * ay - cx * by)
         }
+        // OP: the outer product with the diagonal of the rotation matrix.
         0x0C => {
-            let (x, y, z) = gte.vector(3)
-            let (a, b, c) = (gte.half(0, 0), gte.half(0, 4), gte.half(0, 8))
-            gte.set_mac(1, z * b - y * c, sf, lm)
-            gte.set_mac(2, x * c - z * a, sf, lm)
-            gte.set_mac(3, y * a - x * b, sf, lm)
+            let (x, y, z) = gte.vertex(3)
+            let (a, b, c) = (gte.element(ROTATION, 0), gte.element(ROTATION, 4), gte.element(ROTATION, 8))
+            gte.set_result(1, z * b - y * c, limits)
+            gte.set_result(2, x * c - z * a, limits)
+            gte.set_result(3, y * a - x * b, limits)
         }
+        // MVMVA: any matrix times any vertex, plus any vector.
         0x12 => {
-            let (x, y, z) = gte.vector((op >> 15) & 3)
-            let add = (op >> 13) & 3
-            // The console gets the far colour wrong: it isn't added, and the first column gets lost.
-            if add == 2 { x = 0 }
-            gte.transform(((op >> 17) & 3) * 8, x, y, z, [5u32, 13, 32, 32][add], sf, lm)
-        }
-        0x10 => gte.fog(wide_rgb(gte.data[6]), sf, lm)
-        0x2A => { for _ in 0..3u32 { gte.fog(wide_rgb(gte.data[20]), sf, lm) } }
-        0x29 => gte.fog(gte.tint(), sf, lm)
-        0x11 => gte.fog([gte.ir(1) << 12, gte.ir(2) << 12, gte.ir(3) << 12], sf, lm)
-        0x1E => gte.light(0, 0, sf, lm)
-        0x20 => { for i in 0..3u32 { gte.light(i, 0, sf, lm) } }
-        0x1B => gte.light(0, 1, sf, lm)
-        0x3F => { for i in 0..3u32 { gte.light(i, 1, sf, lm) } }
-        0x13 => gte.light(0, 2, sf, lm)
-        0x16 => { for i in 0..3u32 { gte.light(i, 2, sf, lm) } }
-        0x1C => gte.light(3, 1, sf, lm)
-        0x14 => gte.light(3, 2, sf, lm)
-        0x28 => { for i in 1..=3u32 { gte.set_mac(i, gte.ir(i) * gte.ir(i), sf, lm) } }
-        0x2D | 0x2E => {
-            let s = gte.data[17] + gte.data[18] + gte.data[19]
-            let four = (op & 63) == 0x2E
-            if four { s += gte.data[16] }
-            let v = s.to_i64() * gte.control[if four { 30u32 } else { 29 }].to_i16().to_i64()
-            gte.set_mac0(v)
-            gte.data[7] = gte.saturate(v >> 12, 0, 0xFFFF, 0x4_0000).to_u32()
-        }
-        0x3D | 0x3E => {
-            let add = (op & 63) == 0x3E
-            for i in 1..=3u32 {
-                let b: i64 = if add { gte.data[24 + i].to_i32().to_i64() << sf } else { 0 }
-                gte.set_mac(i, b + gte.ir(0) * gte.ir(i), sf, lm)
+            let (x, y, z) = gte.vertex((op >> 15) & 3)
+            let plus = [TRANSLATION, AMBIENT_COLOUR, FAR_COLOUR, NOTHING][(op >> 13) & 3]
+            if plus == FAR_COLOUR {
+                // The console gets this one wrong: it isn't added, and the first column gets lost.
+                x = 0
+                plus = NOTHING
             }
-            gte.push_colour()
+            gte.transform(((op >> 17) & 3) * 8, x, y, z, plus, limits)
+        }
+        // DPCS, DPCT, DCPL, INTPL: fog on a colour, on the last three, on a tinted one, or on any vector.
+        0x10 => gte.add_fog(unpack_colour(gte.data[COLOUR]), limits)
+        0x2A => { for _ in 0..3u32 { gte.add_fog(unpack_colour(gte.data[COLOURS]), limits) } }
+        0x29 => gte.add_fog(gte.tinted(), limits)
+        0x11 => gte.add_fog([gte.ir(1) << 12, gte.ir(2) << 12, gte.ir(3) << 12], limits)
+        // NCS, NCCS, NCDS: light one vertex. NCT, NCCT, NCDT: light three.
+        0x1E => gte.light(0, .Plain, limits)
+        0x1B => gte.light(0, .Tinted, limits)
+        0x13 => gte.light(0, .TintedInFog, limits)
+        0x20 => { for i in 0..3u32 { gte.light(i, .Plain, limits) } }
+        0x3F => { for i in 0..3u32 { gte.light(i, .Tinted, limits) } }
+        0x16 => { for i in 0..3u32 { gte.light(i, .TintedInFog, limits) } }
+        // CC, CDP: the same, from the amount of each light.
+        0x1C => gte.light(3, .Tinted, limits)
+        0x14 => gte.light(3, .TintedInFog, limits)
+        // SQR: squares.
+        0x28 => { for i in 1..=3u32 { gte.set_result(i, gte.ir(i) * gte.ir(i), limits) } }
+        // AVSZ3, AVSZ4: the average depth of the last three or four points.
+        0x2D => gte.average_depth(gte.data[17] + gte.data[18] + gte.data[19], AVERAGE_OF_3)
+        0x2E => gte.average_depth(gte.data[16] + gte.data[17] + gte.data[18] + gte.data[19], AVERAGE_OF_4)
+        // GPF, GPL: a vector times a number, perhaps added to the last result.
+        0x3D | 0x3E => {
+            let adds = (op & 63) == 0x3E
+            for i in 1..=3u32 {
+                let start: i64 = if adds { gte.data[MAC + i].to_i32().to_i64() << limits.shift } else { 0 }
+                gte.set_result(i, start + gte.ir(0) * gte.ir(i), limits)
+            }
+            gte.push_result()
         }
         _ => {}
     }
-    if (gte.control[31] & 0x7F87_E000) != 0 { gte.control[31] |= 0x8000_0000 }
+    if (gte.control[FLAGS] & SERIOUS_FLAGS) != 0 { gte.control[FLAGS] |= 0x8000_0000 }
+}
+
+/// The control register `factor` holds 1/3 or 1/4, or whatever suits the program.
+priv fn Gte.average_depth(mut gte: Gte, sum: u32, factor: u32) {
+    let average = sum.to_i64() * gte.setting(factor).to_i16().to_i64()
+    gte.set_mac0(average)
+    gte.data[AVERAGE_DEPTH] = gte.saturate(average >> 12, 0, 0xFFFF, FLAG_DEPTH).to_u32()
 }
 
 @overflow(wrap)
 pub fn Gte.read_data(gte: Gte, i: u32) -> u32 {
     match i {
-        15 => gte.data[14]
+        15 => gte.data[LAST_POINT]
+        // IR1 to IR3 as a colour with 5 bits for each part.
         28 | 29 => {
-            let c: u32 = 0
-            for k in 0..3u32 { c |= std.num.clamp(gte.data[9 + k].to_i32() >> 7, 0, 31).to_u32() << (k * 5) }
-            c
+            let colour: u32 = 0
+            for k in 0..3u32 { colour |= std.num.clamp(gte.ir(k + 1) >> 7, 0, 31).to_u32() << (k * 5) }
+            colour
         }
+        // How many bits at the top of register 30 are the same.
         31 => {
             let v = gte.data[30]
             (if (v >> 31) != 0 { ~v } else { v }).leading_zeros()
@@ -250,27 +340,26 @@ pub fn Gte.read_data(gte: Gte, i: u32) -> u32 {
 @overflow(wrap)
 pub fn Gte.write_data(mut gte: Gte, i: u32, v: u32) {
     match i {
+        // 16 bits with a sign: the third part of a vertex, and IR0 to IR3.
         1 | 3 | 5 | 8 | 9 | 10 | 11 => { gte.data[i & 31] = v.to_i16().to_u32() }
+        // Depths have no sign.
         7 | 16 | 17 | 18 | 19 => { gte.data[i & 31] = v & 0xFFFF }
-        15 => {
-            gte.data[12] = gte.data[13]
-            gte.data[13] = gte.data[14]
-            gte.data[14] = v
-        }
-        28 => { for k in 0..3u32 { gte.data[9 + k] = ((v >> (k * 5)) & 31) << 7 } }
+        15 => gte.push_point(v)
+        28 => { for k in 0..3u32 { gte.data[IR + 1 + k] = ((v >> (k * 5)) & 31) << 7 } }
         _ => { gte.data[i & 31] = v }
     }
 }
 
 pub fn Gte.read_control(gte: Gte, i: u32) -> u32 {
     match i {
+        // Those with a single number of 16 bits.
         4 | 12 | 20 | 26 | 27 | 29 | 30 => gte.control[i & 31].to_i16().to_u32()
         _ => gte.control[i & 31]
     }
 }
 
 pub fn Gte.write_control(mut gte: Gte, i: u32, v: u32) {
-    gte.control[i & 31] = if i == 31 {
-        (v & 0x7FFF_F000) | (if (v & 0x7F87_E000) != 0 { 0x8000_0000 } else { 0 })
+    gte.control[i & 31] = if i == FLAGS {
+        (v & 0x7FFF_F000) | (if (v & SERIOUS_FLAGS) != 0 { 0x8000_0000 } else { 0 })
     } else { v }
 }

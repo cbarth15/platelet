@@ -187,8 +187,8 @@ priv fn Registers.set(mut set: Registers, r: u32, on: bool) {
     set.bits = if on { set.bits | bit } else { set.bits & ~bit }
 }
 
-/// Go once through the loop from `top` to the branch at `pc`. It waits if it polls fixed addresses, and if its last test
-/// depends on what it polled. From one turn to the next it may only carry a timeout.
+/// Go once through the loop from `top` to the branch at `pc`. It waits if it polls fixed addresses, and if its last
+/// test depends on what it polled. From one turn to the next it may only carry a timeout.
 @overflow(wrap)
 priv fn study_loop(m: Machine, pc: u32, top: u32) -> Loop {
     let end = pc + 8
