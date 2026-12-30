@@ -155,8 +155,8 @@ pub fn Machine.look_at_gpu(mut m: Machine) -> u32 {
     m.gpu.status(line)
 }
 
-/// Every 16 scanlines, and at the end of a frame: make sound, in batches of about 45 samples. Nothing else needs
-/// to know about a scanline; who asks for the current one gets it from the time.
+/// At the end of the picture and of the frame, and every 16 scanlines while the sound hardware may interrupt.
+/// Nothing else needs to know about a scanline; who asks for the current one gets it from the time.
 @overflow(wrap)
 priv fn reach_line(mut m: Machine, t: u64) {
     let (picture, all): (u32, u32) = if (m.gpu.display_mode & 8) != 0 { (256, 314) } else { (240, 263) }
@@ -172,5 +172,5 @@ priv fn reach_line(mut m: Machine, t: u64) {
         m.gpu.field ^= 1
         line = 0
     }
-    m.plan_line(std.num.min((line | 15) + 1, all))
+    m.plan_line(if m.spu.may_interrupt() { std.num.min((line | 15) + 1, all) } else if line < picture { picture } else { all })
 }

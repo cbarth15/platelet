@@ -47,6 +47,7 @@ pub fn Machine.write_bus(mut m: Machine, p: u32, v: u32, n: u32) {
 @overflow(wrap)
 priv fn read_register(mut m: Machine, p: u32, n: u32) -> u32 {
     if p >= 0xC00 {
+        Spu.run(mut m)
         let lo = Spu.read(m, p & 0x3FE)
         return if n == 4 { lo | (Spu.read(m, (p & 0x3FE) + 2) << 16) } else { lo >> ((p & 1) * 8) }
     }

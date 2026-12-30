@@ -40,6 +40,9 @@ pub struct Voice {
 priv const ADPCM_LAST: [i32; 8] = [0, 60, 115, 98, 122, 0, 0, 0]
 priv const ADPCM_OLDER: [i32; 8] = [0, 0, -52, -55, -60, 0, 0, 0]
 
+/// Does the program want to know when the sound hardware reaches some address?
+pub fn Spu.may_interrupt(spu: Spu) -> bool { (spu.registers[0xD5] & 0x40) != 0 }
+
 @overflow(wrap)
 pub fn Spu.read(m: Machine, p: u32) -> u32 {
     if p < 0x180 && (p & 15) == 12 { return m.spu.voices[(p >> 4) % 24].level.to_u32() & 0xFFFF }
@@ -83,6 +86,7 @@ pub fn Spu.write(mut m: Machine, p: u32, v: u32) {
             m.spu.ram[(m.spu.transfer_address + 1) & 0x7_FFFF] = (v >> 8).to_u8()
             m.spu.transfer_address += 2
         }
+        0x1AA => { if m.spu.may_interrupt() { m.plan_line(m.line_at(m.clock) + 1) } }
         _ => {}
     }
 }
@@ -93,7 +97,7 @@ priv fn decode_samples(mut m: Machine, i: u32) {
     let a = m.spu.voices[i].address & 0x7_FFF0
     let head = m.spu.ram[a].to_u32()
     let flag = m.spu.ram[a | 1].to_u32()
-    if (m.spu.registers[0xD5] & 0x40) != 0 && ((m.spu.registers[0xD2].to_u32() << 3) & 0x7_FFF0) == a { m.raise(0x200) }
+    if m.spu.may_interrupt() && ((m.spu.registers[0xD2].to_u32() << 3) & 0x7_FFF0) == a { m.raise(0x200) }
     let sh = (if (head & 15) > 12 { 9 } else { head & 15 }).to_i32()
     let (f0, f1) = (ADPCM_LAST[(head >> 4) & 7], ADPCM_OLDER[(head >> 4) & 7])
     let s1 = m.spu.voices[i].samples[28].to_i32()
@@ -188,8 +192,9 @@ priv fn mix(mut m: Machine, n: u32) {
             let e = m.spu.voices[i].level
             let wait = m.spu.voices[i].wait
             let p = m.spu.voices[i].position
-            for k in 0..n {
-                if p >= 28 << 12 {
+            let k: u32 = 0
+            while k < n {
+                while p >= 28 << 12 {
                     p -= 28 << 12
                     decode_samples(mut m, i)
                 }
@@ -198,17 +203,26 @@ priv fn mix(mut m: Machine, n: u32) {
                     e = 0
                     break
                 }
-                let at = p >> 12
-                let s = m.spu.voices[i].samples[at & 31].to_i32()
-                s += ((m.spu.voices[i].samples[(at + 1) & 31].to_i32() - s) * (p & 4095).to_i32()) >> 12
-                if hiss { s = noise[k & 63] }
-                s = (s * e) >> 15
-                let step = pitch
-                if bend { step = std.num.min((m.spu.registers[i * 8 + 2].to_i32() * (last[k & 63] + 0x8000) >> 15).to_u32() & 0xFFFF, 0x4000) }
-                if keep { last[k & 63] = s }
-                p += step
-                l[k & 63] += (s * vl) >> 15
-                r[k & 63] += (s * vr) >> 15
+                // The volume stays the same for `wait` samples, this one included.
+                let start = k
+                let stop = k + std.num.min(n - k, wait)
+                let (el, er) = ((e * vl) >> 15, (e * vr) >> 15)
+                if (el | er) == 0 && !keep {
+                    p += pitch * (stop - k)
+                    k = stop
+                }
+                while k < stop && p < 28 << 12 {
+                    let at = p >> 12
+                    let s = m.spu.voices[i].samples[at & 31].to_i32()
+                    s += ((m.spu.voices[i].samples[(at + 1) & 31].to_i32() - s) * (p & 4095).to_i32()) >> 12
+                    if hiss { s = noise[k & 63] }
+                    p += if bend { std.num.min((pitch.to_i32() * (last[k & 63] + 0x8000) >> 15).to_u32() & 0xFFFF, 0x4000) } else { pitch }
+                    if keep { last[k & 63] = (s * e) >> 15 }
+                    l[k & 63] += (s * el) >> 15
+                    r[k & 63] += (s * er) >> 15
+                    k += 1
+                }
+                wait -= k - start - 1
             }
             m.spu.voices[i].position = p
             m.spu.voices[i].wait = wait
