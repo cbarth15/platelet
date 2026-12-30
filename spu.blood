@@ -1,0 +1,178 @@
+/// 24 voices, linear interpolation, plus CD sound. No reverb, volume sweeps or capture buffers.
+namespace platelet
+
+const F0: [i32; 8] = [0, 60, 115, 98, 122, 0, 0, 0]
+const F1: [i32; 8] = [0, 0, -52, -55, -60, 0, 0, 0]
+
+@overflow(wrap)
+pub fn spu_rd(m: M, p: u32) -> u32 {
+    if p < 0x180 && (p & 15) == 12 { return m.venv[(p >> 4) % 24].to_u32() & 0xFFFF }
+    match p {
+        0x19C => m.sendx & 0xFFFF
+        0x19E => m.sendx >> 16
+        0x1AE => (m.sreg[0xD5].to_u32() & 0x3F) | (if (m.istat & 0x200) != 0 { 0x40 } else { 0 })
+        _ => m.sreg[(p >> 1) & 511].to_u32()
+    }
+}
+
+@overflow(wrap)
+pub fn spu_wr(mut m: M, p: u32, v: u32) {
+    spu_run(mut m)
+    m.sreg[(p >> 1) & 511] = v.to_u16()
+    if p < 0x180 {
+        if (p & 15) == 14 { m.vrep[(p >> 4) % 24] = v << 3 }
+        return
+    }
+    match p {
+        0x188 | 0x18A => { for k in 0..16u32 { if ((v >> k) & 1) != 0 {
+            let i = k + (p & 2) * 8
+            if i < 24 {
+                m.va[i] = m.sreg[i * 8 + 3].to_u32() << 3
+                m.vpos[i] = 28 << 12
+                m.vph[i] = 1
+                m.venv[i] = 0
+                m.vcnt[i] = 0
+                m.sendx &= ~(1 << i)
+                m.vbuf[i * 32 + 27] = 0
+                m.vbuf[i * 32 + 28] = 0
+            }
+        } } }
+        0x18C | 0x18E => { for k in 0..16u32 {
+            let i = k + (p & 2) * 8
+            if ((v >> k) & 1) != 0 && i < 24 && m.vph[i] != 0 { m.vph[i] = 4 }
+        } }
+        0x1A6 => { m.staddr = v << 3 }
+        0x1A8 => {
+            m.sram[m.staddr & 0x7_FFFF] = v.to_u8()
+            m.sram[(m.staddr + 1) & 0x7_FFFF] = (v >> 8).to_u8()
+            m.staddr += 2
+        }
+        _ => {}
+    }
+}
+
+/// Decode the next 28 samples of a voice. Slot 0 keeps the previous block's last one, to interpolate from.
+@overflow(wrap)
+fn spu_block(mut m: M, i: u32) {
+    let a = m.va[i] & 0x7_FFF0
+    let o = i * 32
+    let head = m.sram[a].to_u32()
+    let flag = m.sram[a | 1].to_u32()
+    if (m.sreg[0xD5] & 0x40) != 0 && ((m.sreg[0xD2].to_u32() << 3) & 0x7_FFF0) == a { raise(mut m, 0x200) }
+    let sh = (if (head & 15) > 12 { 9 } else { head & 15 }).to_i32()
+    let (f0, f1) = (F0[(head >> 4) & 7], F1[(head >> 4) & 7])
+    let s1 = m.vbuf[(o + 28) % 768].to_i32()
+    let s2 = m.vbuf[(o + 27) % 768].to_i32()
+    m.vbuf[o % 768] = s1.to_i16()
+    for k in 0..28u32 {
+        let n = m.sram[(a + 2 + (k >> 1)) & 0x7_FFFF].to_u32() >> ((k & 1) * 4)
+        let t = (n << 12).to_i16().to_i32() >> sh
+        let s = std.num.clamp(t + ((s1 * f0 + s2 * f1 + 32) >> 6), -32768, 32767)
+        s2 = s1
+        s1 = s
+        m.vbuf[(o + 1 + k) % 768] = s.to_i16()
+    }
+    if (flag & 4) != 0 { m.vrep[i] = a }
+    m.va[i] = a + 16
+    if (flag & 1) != 0 {
+        m.va[i] = m.vrep[i]
+        m.sendx |= 1 << i
+        if (flag & 2) == 0 {
+            m.vph[i] = 0
+            m.venv[i] = 0
+        }
+    }
+}
+
+/// One step of a voice's volume envelope.
+@overflow(wrap) @inline(always)
+fn envelope(mut m: M, i: u32) {
+    if m.vcnt[i] > 1 {
+        m.vcnt[i] -= 1
+        return
+    }
+    let lo = m.sreg[i * 8 + 4].to_u32()
+    let hi = m.sreg[i * 8 + 5].to_u32()
+    let e = m.venv[i]
+    let (rate, st, down, ex): (u32, u32, bool, bool) = match m.vph[i] {
+        1 => ((lo >> 10) & 31, (lo >> 8) & 3, false, (lo & 0x8000) != 0)
+        2 => ((lo >> 4) & 15, 0, true, true)
+        3 => ((hi >> 8) & 31, (hi >> 6) & 3, (hi & 0x4000) != 0, (hi & 0x8000) != 0)
+        _ => (hi & 31, 0, true, (hi & 0x20) != 0)
+    }
+    let wait: u32 = if rate > 11 { 1 << (rate - 11) } else { 1 }
+    let d = (if down { st.to_i32() - 8 } else { 7 - st.to_i32() }) << (if rate < 11 { 11 - rate } else { 0 }).to_i32()
+    if ex {
+        if down { d = (d * e) >> 15 } else if e > 0x6000 { wait *= 4 }
+    }
+    m.vcnt[i] = wait
+    e = std.num.clamp(e + d, 0, 0x7FFF)
+    m.venv[i] = e
+    match m.vph[i] {
+        1 => { if e == 0x7FFF { m.vph[i] = 2 } }
+        2 => { if e <= ((lo & 15) + 1).to_i32() * 0x800 { m.vph[i] = 3 } }
+        4 => { if e == 0 { m.vph[i] = 0 } }
+        _ => {}
+    }
+}
+
+@overflow(wrap) @inline(always)
+fn vol(v: u16) -> i32 { if v >= 0x8000 { 0x7FFF } else { (v << 1).to_i16().to_i32() } }
+
+/// Make every sample that is due by now.
+@overflow(wrap) @inline(never)
+pub fn spu_run(mut m: M) {
+    while m.sat + 768 <= m.cyc {
+        m.sat += 768
+        let ctl = m.sreg[0xD5].to_u32()
+        let l: i32 = 0
+        let r: i32 = 0
+        m.noisec -= 4 + ((ctl >> 8) & 3)
+        if m.noisec > 0x7FFF_FFFF {
+            m.noisec += 0x2_0000 >> ((ctl >> 10) & 15)
+            let n = m.noise
+            m.noise = (n << 1) | (((n >> 15) ^ (n >> 12) ^ (n >> 11) ^ (n >> 10) ^ 1) & 1)
+        }
+        let non = m.sreg[0xCA].to_u32() | (m.sreg[0xCB].to_u32() << 16)
+        let pmon = m.sreg[0xC8].to_u32() | (m.sreg[0xC9].to_u32() << 16)
+        for i in 0..24u32 {
+            if m.vph[i] != 0 {
+                if m.vpos[i] >= 28 << 12 {
+                    m.vpos[i] -= 28 << 12
+                    spu_block(mut m, i)
+                }
+                let p = m.vpos[i]
+                let k = i * 32 + (p >> 12)
+                let s0 = m.vbuf[k % 768].to_i32()
+                let s = s0 + (((m.vbuf[(k + 1) % 768].to_i32() - s0) * (p & 4095).to_i32()) >> 12)
+                if ((non >> i) & 1) != 0 { s = m.noise.to_i16().to_i32() }
+                envelope(mut m, i)
+                s = (s * m.venv[i]) >> 15
+                let rate = m.sreg[i * 8 + 2].to_u32()
+                if ((pmon >> i) & 1) != 0 && i > 0 { rate = (rate.to_i32() * (m.vlast[i - 1] + 0x8000) >> 15).to_u32() }
+                m.vlast[i] = s
+                m.vpos[i] = p + std.num.min(rate & 0xFFFF, 0x4000)
+                l += (s * vol(m.sreg[i * 8])) >> 15
+                r += (s * vol(m.sreg[i * 8 + 1])) >> 15
+            }
+        }
+        if (ctl & 0x4000) == 0 {
+            l = 0
+            r = 0
+        }
+        l = (l * vol(m.sreg[0xC0])) >> 15
+        r = (r * vol(m.sreg[0xC1])) >> 15
+        if m.cdr != m.cdw {
+            if (ctl & 1) != 0 && !m.cmute {
+                l += (m.cda[(m.cdr * 2) & 0xFFFF].to_i32() * m.sreg[0xD8].to_i16().to_i32()) >> 15
+                r += (m.cda[(m.cdr * 2 + 1) & 0xFFFF].to_i32() * m.sreg[0xD9].to_i16().to_i32()) >> 15
+            }
+            m.cdr = (m.cdr + 1) & 0x7FFF
+        }
+        if m.outn < 4096 {
+            m.out[(m.outn * 2) & 8191] = std.num.clamp(l, -32768, 32767).to_i16()
+            m.out[(m.outn * 2 + 1) & 8191] = std.num.clamp(r, -32768, 32767).to_i16()
+            m.outn += 1
+        }
+    }
+}

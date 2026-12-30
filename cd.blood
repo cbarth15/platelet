@@ -1,0 +1,352 @@
+/// The CD drive: commands, data sectors, XA and CD audio. Seeks are nearly instant.
+namespace platelet
+
+const NONE: u32 = 0xFFFF_FFFF
+/// CPU cycles for a sector at normal speed.
+const SECTOR: u64 = 451_584
+
+@overflow(wrap)
+fn bcd(v: u32) -> u8 { ((v / 10) * 16 + v % 10).to_u8() }
+
+@overflow(wrap)
+fn unbcd(v: u8) -> u32 { (v >> 4).to_u32() * 10 + (v & 15).to_u32() }
+
+/// The track at a sector: its place in the list.
+fn track_at(m: M, lba: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..m.trk.len() { if m.trk[i].pre <= lba { n = i } }
+    n
+}
+
+@overflow(wrap)
+fn answer(mut m: M, irq: u32, b: [u8]) {
+    m.crn = 0
+    m.crp = 0
+    for x in b {
+        m.cres[m.crn & 15] = x
+        m.crn += 1
+    }
+    m.cifl = irq
+    if (m.cien & irq) != 0 { raise(mut m, 4) }
+}
+
+@overflow(wrap)
+pub fn cd_rd(mut m: M, i: u32) -> u32 {
+    match i {
+        0 => {
+            let s = m.cidx | 0x18
+            if m.cpn != 0 { s &= ~8 }
+            if m.crp < m.crn { s |= 0x20 }
+            if m.cdp < m.cde { s |= 0x40 }
+            if m.ev[EV_CMD] != NEVER { s |= 0x80 }
+            s
+        }
+        1 => {
+            let v: u32 = if m.crp < m.crn { m.cres[m.crp & 15].to_u32() } else { 0 }
+            m.crp += 1
+            v
+        }
+        2 => cd_byte(mut m)
+        _ => 0xE0 | (if (m.cidx & 1) == 0 { m.cien } else { m.cifl })
+    }
+}
+
+@overflow(wrap) @inline(always)
+fn cd_byte(mut m: M) -> u32 {
+    if m.cdp >= m.cde || m.cdp >= 2352 { return 0 }
+    let v = m.csec[m.cdp].to_u32()
+    m.cdp += 1
+    v
+}
+
+@overflow(wrap)
+pub fn cd_word(mut m: M) -> u32 {
+    let a = cd_byte(mut m)
+    let b = cd_byte(mut m)
+    let c = cd_byte(mut m)
+    a | (b << 8) | (c << 16) | (cd_byte(mut m) << 24)
+}
+
+@overflow(wrap)
+pub fn cd_wr(mut m: M, i: u32, v: u32) {
+    if i == 0 {
+        m.cidx = v & 3
+        return
+    }
+    match i * 4 + m.cidx {
+        4 => {
+            m.ccmd = v
+            at(mut m, EV_CMD, 20_000)
+        }
+        8 => {
+            m.cpar[m.cpn & 15] = v.to_u8()
+            m.cpn += 1
+        }
+        9 => { m.cien = v & 31 }
+        12 => {
+            if (v & 0x80) == 0 {
+                m.cdp = 0
+                m.cde = 0
+            } else if m.cdp >= m.cde {
+                let whole = (m.cmode & 0x20) != 0
+                m.cdp = if whole { 12 } else { 24 }
+                m.cde = if whole { 2352 } else { 24 + 2048 }
+            }
+        }
+        13 => {
+            m.cifl &= ~v
+            if (v & 0x40) != 0 { m.cpn = 0 }
+            kick(mut m)
+        }
+        _ => {}
+    }
+}
+
+/// Later answers: `kind` picks what `cd_second` says.
+@overflow(wrap)
+fn later(mut m: M, kind: u32, delay: u64) {
+    m.csnd = kind
+    at(mut m, EV_SND, delay)
+}
+
+@overflow(wrap)
+fn halt(mut m: M) {
+    m.cstat = 2
+    m.ev[EV_READ] = NEVER
+}
+
+@overflow(wrap)
+pub fn cd_command(mut m: M) {
+    if m.cifl != 0 {
+        at(mut m, EV_CMD, 2000)
+        return
+    }
+    let n = m.cpn
+    m.cpn = 0
+    let st = m.cstat.to_u8()
+    let disc = m.trk.len() > 0
+    let lost = std.num.min(m.clba, m.leadout)
+    match m.ccmd {
+        0x02 => {
+            m.cset = (unbcd(m.cpar[0]) * 60 + unbcd(m.cpar[1])) * 75 + unbcd(m.cpar[2]) - 150
+            answer(mut m, 3, [st])
+        }
+        0x03 => {
+            let t = unbcd(m.cpar[0]).to_u64()
+            if n > 0 && t > 0 && t <= m.trk.len() { m.cset = m.trk[t - 1].start }
+            if m.cset != NONE { m.clba = m.cset }
+            m.cset = NONE
+            m.cstat = 0x82
+            at(mut m, EV_READ, SECTOR)
+            answer(mut m, 3, [0x82])
+        }
+        0x06 | 0x1B => {
+            if !disc {
+                answer(mut m, 5, [st | 1, 0x80])
+                return
+            }
+            if m.cset != NONE { m.clba = m.cset }
+            m.cset = NONE
+            m.cstat = 0x22
+            m.cdr = m.cdw
+            at(mut m, EV_READ, cd_pace(m))
+            answer(mut m, 3, [0x22])
+        }
+        0x08 => {
+            halt(mut m)
+            answer(mut m, 3, [st])
+            later(mut m, 0, 50_000)
+        }
+        0x09 => {
+            halt(mut m)
+            answer(mut m, 3, [st])
+            later(mut m, 0, 50_000)
+        }
+        0x0A | 0x1C => {
+            halt(mut m)
+            m.cmode = 0x20
+            m.cset = NONE
+            answer(mut m, 3, [st])
+            later(mut m, 0, 100_000)
+        }
+        0x0B | 0x0C => {
+            m.cmute = m.ccmd == 0x0B
+            answer(mut m, 3, [st])
+        }
+        0x0D => {
+            m.cfile = m.cpar[0].to_u32()
+            m.cchan = m.cpar[1].to_u32()
+            answer(mut m, 3, [st])
+        }
+        0x0E => {
+            m.cmode = m.cpar[0].to_u32()
+            answer(mut m, 3, [st])
+        }
+        0x0F => answer(mut m, 3, [st, m.cmode.to_u8(), 0, m.cfile.to_u8(), m.cchan.to_u8()])
+        0x10 => {
+            let b: [u8; 8] = [0; 8]
+            for i in 0..8u32 { b[i] = m.csec[12 + i] }
+            answer(mut m, 3, b)
+        }
+        0x11 => {
+            let b = place(m, lost)
+            answer(mut m, 3, b)
+        }
+        0x13 => answer(mut m, 3, [st, 1, bcd(m.trk.len().to_u32())])
+        0x14 => {
+            let t = unbcd(m.cpar[0]).to_u64()
+            let a = (if t == 0 || t > m.trk.len() { m.leadout } else { m.trk[t - 1].start }) + 150
+            answer(mut m, 3, [st, bcd(a / 4500), bcd(a / 75 % 60)])
+        }
+        0x15 | 0x16 => {
+            halt(mut m)
+            if m.cset != NONE { m.clba = m.cset }
+            answer(mut m, 3, [st])
+            later(mut m, 0, 60_000)
+        }
+        0x19 => {
+            if m.cpar[0] == 0x20 { answer(mut m, 3, [0x94, 0x09, 0x19, 0xC0]) } else { answer(mut m, 3, [st]) }
+        }
+        0x1A => {
+            answer(mut m, 3, [st])
+            later(mut m, if disc { 1 } else { 2 }, 34_000)
+        }
+        0x07 | 0x12 | 0x1E => {
+            answer(mut m, 3, [st])
+            later(mut m, 0, 50_000)
+        }
+        0x01 => answer(mut m, 3, [st])
+        _ => answer(mut m, 5, [st | 1, 0x40])
+    }
+}
+
+/// Track, index, and the position within the track and on the disc.
+@overflow(wrap)
+fn place(m: M, lba: u32) -> [u8; 8] {
+    if m.trk.len() == 0 { return [0; 8] }
+    let t = track_at(m, lba)
+    let start = m.trk[t].start
+    let before = lba < start
+    let a = if before { start - lba } else { lba - start }
+    let b = lba + 150
+    [bcd(t.to_u32() + 1), if before { 0 } else { 1 }, bcd(a / 4500), bcd(a / 75 % 60), bcd(a % 75), bcd(b / 4500), bcd(b / 75 % 60), bcd(b % 75)]
+}
+
+@overflow(wrap)
+pub fn cd_second(mut m: M) {
+    if m.cifl != 0 {
+        at(mut m, EV_SND, 2000)
+        return
+    }
+    match m.csnd {
+        // The drive always claims the region of the BIOS, so any disc boots.
+        1 => answer(mut m, 2, [2, 0, 0x20, 0, 'S', 'C', 'E', bios_region(m)])
+        2 => answer(mut m, 5, [8, 0x40, 0, 0, 0, 0, 0, 0])
+        _ => answer(mut m, 2, [m.cstat.to_u8()])
+    }
+}
+
+/// The BIOS names its region at the end of its version text: A, E or J.
+fn bios_region(m: M) -> u8 {
+    for i in 0x7FF00..0x7FFF0u32 {
+        if m.bios[i] == 'S' && m.bios[i + 1] == 'y' && m.bios[i + 2] == 's' {
+            for k in i..(i + 48) {
+                if m.bios[k] == ' ' && m.bios[k + 1] == 'E' { return 'E' }
+                if m.bios[k] == ' ' && m.bios[k + 1] == 'J' { return 'I' }
+            }
+        }
+    }
+    'A'
+}
+
+fn cd_pace(m: M) -> u64 { if (m.cmode & 0x80) != 0 { SECTOR / 2 } else { SECTOR } }
+
+/// The next sector comes under the lens.
+@overflow(wrap)
+pub fn cd_sector(mut m: M, t: u64, d: Vec<std.ReadMap>) {
+    if m.trk.len() == 0 { return }
+    let k = m.trk[track_at(m, m.clba)]
+    let raw = d[k.file].view_of()
+    let o = k.off + (m.clba.to_u64() - k.start.to_u64()) * 2352
+    if m.clba >= m.leadout || o + 2352 > raw.len() {
+        halt(mut m)
+        if m.cifl == 0 { answer(mut m, 4, [2]) }
+        return
+    }
+    let s = raw[o..o + 2352]
+    if (m.cstat & 0x80) != 0 {
+        for i in 0..588u64 { cd_push(mut m, half(s, i * 4), half(s, i * 4 + 2)) }
+        if (m.cmode & 4) != 0 && m.clba % 10 == 0 && m.cifl == 0 {
+            let p = place(m, m.clba)
+            if m.clba % 20 == 0 { answer(mut m, 1, [0x82, p[0], p[1], p[5], p[6], p[7], 0, 0]) }
+            else { answer(mut m, 1, [0x82, p[0], p[1], p[2], p[3] | 0x80, p[4], 0, 0]) }
+        }
+        m.clba += 1
+        m.ev[EV_READ] = t + SECTOR
+        return
+    }
+    let xa = (m.cmode & 0x40) != 0 && s[15] == 2 && (s[18] & 0x44) == 0x44
+    if xa {
+        if (m.cmode & 8) == 0 || (s[16].to_u32() == m.cfile && s[17].to_u32() == m.cchan) { xa_sector(mut m, s) }
+    } else {
+        if m.cifl != 0 {
+            at(mut m, EV_READ, 2000)
+            return
+        }
+        for i in 0..2352u64 { m.csec[i] = s[i] }
+        m.cdp = 0
+        m.cde = 0
+        answer(mut m, 1, [m.cstat.to_u8()])
+    }
+    m.clba += 1
+    m.ev[EV_READ] = std.num.max(t, m.cyc - SECTOR / 4) + cd_pace(m)
+}
+
+fn half(s: [u8], i: u64) -> i32 { (s[i].to_u16() | (s[i + 1].to_u16() << 8)).to_i16().to_i32() }
+
+@overflow(wrap)
+fn cd_push(mut m: M, l: i32, r: i32) {
+    let n = (m.cdw + 1) & 0x7FFF
+    if n == m.cdr { return }
+    m.cda[(m.cdw * 2) & 0xFFFF] = l.to_i16()
+    m.cda[(m.cdw * 2 + 1) & 0xFFFF] = r.to_i16()
+    m.cdw = n
+}
+
+/// 18 groups of 4-bit ADPCM, at 37.8 or 18.9 kHz, stretched to 44.1 kHz.
+@overflow(wrap)
+fn xa_sector(mut m: M, s: [u8]) {
+    let code = s[19]
+    let stereo = (code & 1) != 0
+    let rate: u32 = if (code & 4) != 0 { 18_900 } else { 37_800 }
+    if (code & 0x30) != 0 { return }
+    let pcm: [i32; 224] = [0; 224]
+    for g in 0..18u64 {
+        let o = 24 + g * 128
+        for u in 0..8u64 {
+            let h = s[o + 4 + u].to_u32()
+            let sh = (if (h & 15) > 12 { 9 } else { h & 15 }).to_i32()
+            let (f0, f1) = (F0[(h >> 4) & 3], F1[(h >> 4) & 3])
+            let c = if stereo { u & 1 } else { 0 }
+            let (s1, s2) = (m.xah[c * 2], m.xah[c * 2 + 1])
+            for i in 0..28u64 {
+                let n = s[o + 16 + i * 4 + (u >> 1)].to_u32() >> ((u & 1) * 4).to_u32()
+                let v = std.num.clamp(((n << 12).to_i16().to_i32() >> sh) + ((s1 * f0 + s2 * f1 + 32) >> 6), -32768, 32767)
+                s2 = s1
+                s1 = v
+                let at = if stereo { ((u >> 1) * 28 + i) * 2 + c } else { u * 28 + i }
+                pcm[at % 224] = v
+            }
+            m.xah[c * 2] = s1
+            m.xah[c * 2 + 1] = s2
+        }
+        let n: u64 = if stereo { 112 } else { 224 }
+        for i in 0..n {
+            m.xaph += 44_100
+            while m.xaph >= rate {
+                m.xaph -= rate
+                if stereo { cd_push(mut m, pcm[(i * 2) % 224], pcm[(i * 2 + 1) % 224]) } else { cd_push(mut m, pcm[i % 224], pcm[i % 224]) }
+            }
+        }
+    }
+}

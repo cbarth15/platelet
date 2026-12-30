@@ -1,0 +1,279 @@
+/// The R3000A, as a plain interpreter. Left out for speed: load delays, the instruction cache,
+/// address errors and overflow traps. Every instruction costs two cycles.
+namespace platelet
+
+@overflow(wrap) @inline(always)
+fn fetch(m: M, pc: u32) -> u32 {
+    if (pc & 0x1FFF_FFFF) < 0x80_0000 { ram32(m, pc) } else { bios32(m, pc) }
+}
+
+@overflow(wrap) @inline(always)
+fn rd(mut m: M, a: u32, n: u32) -> u32 {
+    let p = a & 0x1FFF_FFFF
+    if p < 0x80_0000 { ram32(m, p) >> ((p & 3) * 8) } else { slow_rd(mut m, p, n) }
+}
+
+@overflow(wrap) @inline(always)
+fn wr(mut m: M, a: u32, v: u32, n: u32) {
+    let p = a & 0x1FFF_FFFF
+    if p < 0x80_0000 {
+        if (m.sr & 0x1_0000) != 0 { return }
+        if n == 4 { ram_w32(mut m, p, v) } else {
+            m.ram[p & 0x1F_FFFF] = v.to_u8()
+            if n == 2 { m.ram[(p & 0x1F_FFFF) | 1] = (v >> 8).to_u8() }
+        }
+    } else { slow_wr(mut m, p, v, n) }
+}
+
+/// Enter the exception handler. `pc` is the instruction it hit, `next` the one that would have followed;
+/// if they aren't neighbours, `pc` sits in the delay slot of a taken branch.
+@overflow(wrap)
+fn exc(mut m: M, code: u32, pc: u32, next: u32) {
+    let bd = next != pc + 4
+    m.epc = if bd { pc - 4 } else { pc }
+    m.cause = (m.cause & 0x300) | (code << 2) | (if bd { 0x8000_0000 } else { 0 })
+    m.pc = if (m.sr & 0x40_0000) != 0 { 0xBFC0_0180 } else { 0x8000_0080 }
+    m.npc = m.pc + 4
+    m.sr = (m.sr & ~0x3F) | ((m.sr << 2) & 0x3F)
+}
+
+/// Run until the start of the next vertical blank.
+@overflow(wrap)
+pub fn run(mut m: M, d: Vec<std.ReadMap>) {
+    m.done = false
+    while !m.done {
+        while m.cyc < m.next { step(mut m) }
+        events(mut m, d)
+        if (m.istat & m.imask) != 0 && (m.sr & 0x401) == 0x401 {
+            // A GTE command under an interrupt still runs; the BIOS then skips it.
+            let op = fetch(m, m.pc)
+            if (op >> 25) == 0x25 { gte(mut m, op) }
+            exc(mut m, 0, m.pc, m.npc)
+        }
+    }
+}
+
+/// Opcode 63 doesn't exist on the console. The front end plants it where the BIOS starts its shell, so that a
+/// disc or program starts right away, and on the kernel's call tables to catch printed text.
+@overflow(wrap) @inline(never)
+fn trap(mut m: M, op: u32) {
+    if op == TRAP_SHELL {
+        m.doff = false
+        if m.tty {
+            for v in [0xA0u32, 0xB0] {
+                ram_w32(mut m, v, TRAP_CALL | (ram32(m, v) & 0xFFFF))
+            }
+        }
+        if m.exe.len() > 0x800 { load_exe(mut m) } else {
+            m.pc = m.r[31]
+            m.npc = m.pc + 4
+        }
+    } else {
+        // The table entry starts with "li $t0, address", which still has to happen.
+        m.r[8] = op.to_i16().to_u32()
+        let f = m.r[9] & 0xFF
+        if f == (if m.pc == 0xA4 { 0x3C } else { 0x3D }) { m.ttyb.push(m.r[4].to_u8()) }
+    }
+}
+
+pub const TRAP_SHELL: u32 = 0xFC01_0000
+const TRAP_CALL: u32 = 0xFC00_0000
+
+@overflow(wrap)
+fn word(v: [u8], i: u64) -> u32 {
+    v[i].to_u32() | (v[i + 1].to_u32() << 8) | (v[i + 2].to_u32() << 16) | (v[i + 3].to_u32() << 24)
+}
+
+@overflow(wrap)
+fn load_exe(mut m: M) {
+    let to = word(m.exe, 0x18)
+    let n = std.num.min(word(m.exe, 0x1C).to_u64(), m.exe.len() - 0x800)
+    for i in 0..n { m.ram[(to + i.to_u32()) & 0x1F_FFFF] = m.exe[0x800 + i] }
+    m.pc = word(m.exe, 0x10)
+    m.npc = m.pc + 4
+    m.r[28] = word(m.exe, 0x14)
+    let sp = word(m.exe, 0x30) + word(m.exe, 0x34)
+    if sp != 0 {
+        m.r[29] = sp
+        m.r[30] = sp
+    }
+}
+
+@overflow(wrap) @inline(always)
+fn step(mut m: M) {
+    let pc = m.pc
+    let op = fetch(m, pc)
+    let nx = m.npc
+    m.pc = nx
+    m.npc = nx + 4
+    m.cyc += 2
+    let rt = (op >> 16) & 31
+    let rd_ = (op >> 11) & 31
+    let a = m.r[(op >> 21) & 31]
+    let b = m.r[rt]
+    let imm = op.to_i16().to_u32()
+    match op >> 26 {
+        0 => match op & 63 {
+            0 => { m.r[rd_] = b << ((op >> 6) & 31) }
+            2 => { m.r[rd_] = b >> ((op >> 6) & 31) }
+            3 => { m.r[rd_] = (b.to_i32() >> ((op >> 6) & 31).to_i32()).to_u32() }
+            4 => { m.r[rd_] = b << (a & 31) }
+            6 => { m.r[rd_] = b >> (a & 31) }
+            7 => { m.r[rd_] = (b.to_i32() >> (a & 31).to_i32()).to_u32() }
+            8 | 9 => {
+                m.npc = a
+                if (op & 1) != 0 { m.r[rd_] = nx + 4 }
+            }
+            12 => {
+                exc(mut m, 8, pc, nx)
+                kick(mut m)
+            }
+            13 => {
+                exc(mut m, 9, pc, nx)
+                kick(mut m)
+            }
+            16 => { m.r[rd_] = m.hi }
+            17 => { m.hi = a }
+            18 => { m.r[rd_] = m.lo }
+            19 => { m.lo = a }
+            24 => {
+                let p = a.to_i32().to_i64() * b.to_i32().to_i64()
+                m.lo = p.to_u32()
+                m.hi = (p >> 32).to_u32()
+            }
+            25 => {
+                let p = a.to_u64() * b.to_u64()
+                m.lo = p.to_u32()
+                m.hi = (p >> 32).to_u32()
+            }
+            26 => {
+                if b == 0 {
+                    m.lo = if a.to_i32() < 0 { 1 } else { 0xFFFF_FFFF }
+                    m.hi = a
+                } else if a == 0x8000_0000 && b == 0xFFFF_FFFF {
+                    m.lo = a
+                    m.hi = 0
+                } else {
+                    m.lo = (a.to_i32() / b.to_i32()).to_u32()
+                    m.hi = (a.to_i32() % b.to_i32()).to_u32()
+                }
+            }
+            27 => {
+                if b == 0 {
+                    m.lo = 0xFFFF_FFFF
+                    m.hi = a
+                } else {
+                    m.lo = a / b
+                    m.hi = a % b
+                }
+            }
+            32 | 33 => { m.r[rd_] = a + b }
+            34 | 35 => { m.r[rd_] = a - b }
+            36 => { m.r[rd_] = a & b }
+            37 => { m.r[rd_] = a | b }
+            38 => { m.r[rd_] = a ^ b }
+            39 => { m.r[rd_] = ~(a | b) }
+            42 => { m.r[rd_] = if a.to_i32() < b.to_i32() { 1 } else { 0 } }
+            43 => { m.r[rd_] = if a < b { 1 } else { 0 } }
+            _ => exc(mut m, 10, pc, nx)
+        }
+        1 => {
+            let neg = a.to_i32() < 0
+            if (rt & 0x1E) == 0x10 { m.r[31] = nx + 4 }
+            if neg != ((rt & 1) != 0) { m.npc = nx + (imm << 2) }
+        }
+        2 => { m.npc = (nx & 0xF000_0000) | ((op & 0x3FF_FFFF) << 2) }
+        3 => {
+            m.r[31] = nx + 4
+            m.npc = (nx & 0xF000_0000) | ((op & 0x3FF_FFFF) << 2)
+        }
+        4 => { if a == b { m.npc = nx + (imm << 2) } }
+        5 => { if a != b { m.npc = nx + (imm << 2) } }
+        6 => { if a.to_i32() <= 0 { m.npc = nx + (imm << 2) } }
+        7 => { if a.to_i32() > 0 { m.npc = nx + (imm << 2) } }
+        8 | 9 => { m.r[rt] = a + imm }
+        10 => { m.r[rt] = if a.to_i32() < imm.to_i32() { 1 } else { 0 } }
+        11 => { m.r[rt] = if a < imm { 1 } else { 0 } }
+        12 => { m.r[rt] = a & (op & 0xFFFF) }
+        13 => { m.r[rt] = a | (op & 0xFFFF) }
+        14 => { m.r[rt] = a ^ (op & 0xFFFF) }
+        15 => { m.r[rt] = op << 16 }
+        16 => cop0(mut m, op, rt, rd_)
+        18 => cop2(mut m, op, rt, rd_)
+        32 => { m.r[rt] = rd(mut m, a + imm, 1).to_i8().to_u32() }
+        33 => { m.r[rt] = rd(mut m, a + imm, 2).to_i16().to_u32() }
+        34 | 38 | 42 | 46 => unaligned(mut m, op, a + imm, rt)
+        35 => { m.r[rt] = rd(mut m, a + imm, 4) }
+        36 => { m.r[rt] = rd(mut m, a + imm, 1) & 0xFF }
+        37 => { m.r[rt] = rd(mut m, a + imm, 2) & 0xFFFF }
+        40 => wr(mut m, a + imm, b, 1)
+        41 => wr(mut m, a + imm, b, 2)
+        43 => wr(mut m, a + imm, b, 4)
+        50 => {
+            let v = rd(mut m, a + imm, 4)
+            gte_set(mut m, rt, v)
+        }
+        58 => {
+            let v = gte_get(m, rt)
+            wr(mut m, a + imm, v, 4)
+        }
+        63 => trap(mut m, op)
+        _ => exc(mut m, 10, pc, nx)
+    }
+    m.r[0] = 0
+}
+
+@overflow(wrap) @inline(never)
+fn cop0(mut m: M, op: u32, rt: u32, reg: u32) {
+    match (op >> 21) & 31 {
+        0 => {
+            let pend: u32 = if (m.istat & m.imask) != 0 { 0x400 } else { 0 }
+            m.r[rt] = match reg {
+                12 => m.sr
+                13 => (m.cause & ~0x400) | pend
+                14 => m.epc
+                15 => 2
+                _ => 0
+            }
+        }
+        4 => {
+            if reg == 12 { m.sr = m.r[rt] }
+            if reg == 13 { m.cause = (m.cause & ~0x300) | (m.r[rt] & 0x300) }
+            kick(mut m)
+        }
+        16 => {
+            m.sr = (m.sr & ~0xF) | ((m.sr >> 2) & 0xF)
+            kick(mut m)
+        }
+        _ => {}
+    }
+}
+
+@overflow(wrap) @inline(never)
+fn cop2(mut m: M, op: u32, rt: u32, reg: u32) {
+    if (op & 0x200_0000) != 0 {
+        gte(mut m, op)
+        return
+    }
+    match (op >> 21) & 31 {
+        0 => { m.r[rt] = gte_get(m, reg) }
+        2 => { m.r[rt] = gte_cget(m, reg) }
+        4 => gte_set(mut m, reg, m.r[rt])
+        6 => gte_cset(mut m, reg, m.r[rt])
+        _ => {}
+    }
+}
+
+/// LWL, LWR, SWL, SWR.
+@overflow(wrap) @inline(never)
+fn unaligned(mut m: M, op: u32, a: u32, rt: u32) {
+    let w = rd(mut m, a & ~3, 4)
+    let s = (a & 3) * 8
+    let b = m.r[rt]
+    match op >> 26 {
+        34 => { m.r[rt] = (w << (24 - s)) | (b & (0xFF_FFFF >> s)) }
+        38 => { m.r[rt] = (w >> s) | (b & ~(0xFFFF_FFFF >> s)) }
+        42 => wr(mut m, a & ~3, (b >> (24 - s)) | (w & (0xFFFF_FF00 << s)), 4)
+        _ => wr(mut m, a & ~3, (b << s) | (w & ~(0xFFFF_FFFF << s)), 4)
+    }
+}

@@ -1,0 +1,7 @@
+/platelet
+/out/
+*.mcd
+*.ppm
+*.png
+*.wav
+.blood/

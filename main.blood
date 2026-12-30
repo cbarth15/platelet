@@ -1,0 +1,352 @@
+/// The front end: command line, discs, and an SDL2 window with sound and controls.
+namespace platelet
+
+@repr(transparent) pub struct Win { priv raw: u64 }
+@repr(transparent) pub struct Ren { priv raw: u64 }
+@repr(transparent) pub struct Tex { priv raw: u64 }
+@repr(transparent) pub struct Joy { priv raw: u64 }
+
+extern service Sdl {
+    fn init(flags: u32) -> i32 = "SDL_Init"
+    fn quit() -> () = "SDL_Quit"
+    fn delay(ms: u32) -> () = "SDL_Delay"
+    fn window(title: std.ffi.CStr, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Win = "SDL_CreateWindow"
+    fn fullscreen(w: Win, flags: u32) -> i32 = "SDL_SetWindowFullscreen"
+    fn renderer(w: Win, index: i32, flags: u32) -> Ren = "SDL_CreateRenderer"
+    fn logical(r: Ren, w: i32, h: i32) -> i32 = "SDL_RenderSetLogicalSize"
+    fn texture(r: Ren, format: u32, access: i32, w: i32, h: i32) -> Tex = "SDL_CreateTexture"
+    fn update(t: Tex, @ptr rect: Option<[i32]>, @ptr px: [u16], pitch: i32) -> i32 = "SDL_UpdateTexture"
+    fn clear(r: Ren) -> i32 = "SDL_RenderClear"
+    fn draw(r: Ren, t: Tex, @ptr src: [i32], @ptr dst: Option<[i32]>) -> i32 = "SDL_RenderCopy"
+    fn present(r: Ren) -> () = "SDL_RenderPresent"
+    fn poll(@ptr mut e: [u8]) -> i32 = "SDL_PollEvent"
+    fn audio(@ptr name: Option<[u8]>, capture: i32, @ptr want: [u8], @ptr got: Option<[u8]>, change: i32) -> u32 = "SDL_OpenAudioDevice"
+    fn pause(dev: u32, on: i32) -> () = "SDL_PauseAudioDevice"
+    fn queue(dev: u32, @ptr data: [i16], bytes: u32) -> i32 = "SDL_QueueAudio"
+    fn queued(dev: u32) -> u32 = "SDL_GetQueuedAudioSize"
+    fn joystick(i: i32) -> Option<Joy> = "SDL_GameControllerOpen"
+}
+
+const HELP: str = """
+platelet: a tiny PlayStation emulator
+
+  platelet --bios BIOS.bin [GAME.cue | GAME.bin | PROGRAM.exe]
+
+  --intro         play the BIOS intro instead of starting the disc at once
+  --card FILE     memory card (default: the game's name with .mcd)
+  --tty           print what the program prints
+  --headless N    run N frames as fast as possible, without a window
+  --shot FILE     with --headless, save the last frame as a .ppm
+  --wav FILE      with --headless, save the sound
+  --press F:HEX   with --headless, hold these buttons for 6 frames from frame F
+
+  Arrows, Z cross, X circle, A square, S triangle, Q W 1 2 shoulders,
+  Enter start, Backspace select, Tab fast forward, F11 full screen, Esc quit
+"""
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Sdl } {
+        try {
+            start()?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("platelet: can't open $path")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("platelet: bad command line or cue sheet; see --help")
+                1
+            }
+            std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("platelet: a number is too large")
+                1
+            }
+        }
+    }
+}
+
+fn start() needs { Sdl, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let m = M {}
+    let args = std.os.args()
+    let (bios, game, card, shot, wav) = ("", "", "", "", "")
+    let press: Vec<(u32, u32)> = []
+    let limit: u64 = 0
+    let intro = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let v = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        i += 2
+        match a {
+            "--bios" => { bios = v }
+            "--card" => { card = v }
+            "--shot" => { shot = v }
+            "--wav" => { wav = v }
+            "--headless" => { limit = std.num.parse_u64(v)? }
+            "--press" => {
+                let p = v.split(":")
+                if p.len() != 2 { fail std.Malformed { at: i } }
+                press.push((std.num.parse_u32(p[0])?, std.num.parse_u64_radix(p[1], 16)?.to_u32()))
+            }
+            _ => {
+                i -= 1
+                match a {
+                    "--intro" => { intro = true }
+                    "--tty" => { m.tty = true }
+                    _ => {
+                        if a.starts_with("-") {
+                            std.sys.Stdio.eprintln(HELP)
+                            return
+                        }
+                        game = a
+                    }
+                }
+            }
+        }
+    }
+    if bios.is_empty() {
+        std.sys.Stdio.eprintln(HELP)
+        return
+    }
+    let rom = std.sys.Fs.read(bios)?
+    for k in 0..std.num.min(rom.len(), 524288) { m.bios[k] = rom[k] }
+    let low = std.text.ascii_lower_str(game)
+    let disc: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+    defer close_disc(move disc)
+    if low.ends_with(".exe") || low.ends_with(".psexe") || low.ends_with(".ps-exe") {
+        m.exe = std.sys.Fs.read(game)?
+    } else if low.ends_with(".cue") { open_cue(mut m, mut disc, game)? }
+    else if !game.is_empty() {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(game))?
+        m.leadout = (map.len() / 2352).to_u32()
+        m.trk.push(Track { start: 0, pre: 0, file: 0, off: 0, audio: false })
+        disc.push_linear(move map)
+    }
+    if !game.is_empty() && !intro {
+        for k in 0..4u32 { m.bios[0x18000 + k] = (TRAP_SHELL >> (k * 8)).to_u8() }
+    }
+    if card.is_empty() && !game.is_empty() { card = "$game.mcd" }
+    card_format(mut m)
+    if !card.is_empty() && std.sys.Fs.exists(card)? {
+        let c = std.sys.Fs.read(card)?
+        for k in 0..std.num.min(c.len(), 131072) { m.card[k] = c[k] }
+    }
+    m.ev[EV_LINE] = 2153
+    if limit > 0 { headless(mut m, disc, limit, shot, wav, press)? } else { play(mut m, disc, card)? }
+}
+
+fn close_disc(move d: Vec<std.ReadMap>) {
+    Vec.drain_with(move d) { move x => { let _ = try std.ReadMap.close(move x) } }
+}
+
+/// Read a cue sheet: one file for all tracks, or one for each.
+@overflow(wrap)
+fn open_cue(mut m: M, mut disc: Vec<std.ReadMap>, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let dir = std.path.parent(path) ?? "."
+    let base: u32 = 0
+    let size: u32 = 0
+    let audio = false
+    let pre: u32 = NONE
+    for l in std.sys.Fs.read_text(path)?.lines() {
+        let t = l.trim()
+        if t.starts_with("FILE") {
+            let p = t.split("\"")
+            if p.len() < 3 { fail std.Malformed { at: 0 } }
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(std.path.join(dir, p[1])))?
+            base += size
+            size = (map.len() / 2352).to_u32()
+            disc.push_linear(move map)
+        } else if t.starts_with("TRACK") {
+            audio = t.ends_with("AUDIO")
+            pre = NONE
+        } else if t.starts_with("INDEX") {
+            let p = t.split(" ")
+            let c = p[p.len() - 1].split(":")
+            if c.len() != 3 || disc.len() == 0 { fail std.Malformed { at: 0 } }
+            let at = (std.num.parse_u32(c[0])? * 60 + std.num.parse_u32(c[1])?) * 75 + std.num.parse_u32(c[2])?
+            if p[1] == "00" { pre = base + at }
+            if p[1] == "01" {
+                m.trk.push(Track {
+                    start: base + at, pre: if pre == NONE { base + at } else { pre }
+                    file: disc.len() - 1, off: at.to_u64() * 2352, audio
+                })
+            }
+        }
+    }
+    m.leadout = base + size
+}
+
+fn flush_tty(mut m: M) needs { std.sys.Stdio } {
+    if m.ttyb.len() > 0 {
+        let _ = try std.sys.Stdio.write_out(m.ttyb)
+        m.ttyb.clear()
+    }
+}
+
+/// The picture as 8-bit RGB.
+@overflow(wrap)
+fn picture(m: M) -> std.bytes.Bytes {
+    let (at, w, h) = screen(m)
+    let b = std.bytes.Bytes.new()
+    b.push_str("P6\n$w $h\n255\n")
+    for y in 0..h { for x in 0..w {
+        if m.doff { b.push_u24_le(0) } else if (m.dmode & 0x10) != 0 {
+            let o = at * 2 + y * 2048 + x * 3
+            for k in 0..3u32 { b.push_byte((m.vram[((o + k) >> 1) & 0x7_FFFF] >> (((o + k) & 1) * 8).to_u16()).to_u8()) }
+        } else {
+            let c = m.vram[(at + y * 1024 + x) & 0x7_FFFF].to_u32()
+            b.push_byte(((c & 31) << 3).to_u8())
+            b.push_byte((((c >> 5) & 31) << 3).to_u8())
+            b.push_byte((((c >> 10) & 31) << 3).to_u8())
+        }
+    } }
+    b
+}
+
+@overflow(wrap)
+fn headless(mut m: M, d: Vec<std.ReadMap>, limit: u64, shot: str, wav: str, press: Vec<(u32, u32)>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let snd = std.bytes.Bytes.new()
+    let t0 = std.perf.now_ns()
+    for _ in 0..limit {
+        m.pad = 0xFFFF
+        for p in press { if m.frames >= p.0 && m.frames < p.0 + 6 { m.pad &= ~p.1 } }
+        run(mut m, d)
+        if !wav.is_empty() { for i in 0..m.outn * 2 { snd.push_u16_le(m.out[i & 8191].to_u16()) } }
+        m.outn = 0
+        flush_tty(mut m)
+    }
+    let ms = (std.perf.now_ns() - t0) / 1_000_000
+    let pc = ""
+    std.enc.push_hex(mut pc, [(m.pc >> 24).to_u8(), (m.pc >> 16).to_u8(), (m.pc >> 8).to_u8(), m.pc.to_u8()], 4)
+    std.sys.Stdio.eprintln("$limit frames in $ms ms, ${limit * 1000 / std.num.max(ms, 1)} fps, pc $pc")
+    if !shot.is_empty() { std.sys.Fs.write(shot, std.bytes.Bytes.into_vec(move picture(m)))? }
+    if !wav.is_empty() {
+        let h = std.bytes.Bytes.new()
+        let n = snd.len().to_u32()
+        h.push_str("RIFF")
+        h.push_u32_le(n + 36)
+        h.push_str("WAVEfmt ")
+        for v in [16u32, 0x2_0001, 44_100, 176_400, 0x10_0004] { h.push_u32_le(v) }
+        h.push_str("data")
+        h.push_u32_le(n)
+        h.push_bytes(snd)
+        std.sys.Fs.write(wav, std.bytes.Bytes.into_vec(move h))?
+    }
+}
+
+fn e32(e: [u8], i: u64) -> u32 { e[i].to_u32() | (e[i + 1].to_u32() << 8) | (e[i + 2].to_u32() << 16) | (e[i + 3].to_u32() << 24) }
+
+/// The pad bit for a key, by scancode.
+fn key(c: u32) -> u32 {
+    match c {
+        42 => 0x0001
+        40 => 0x0008
+        82 => 0x0010
+        79 => 0x0020
+        81 => 0x0040
+        80 => 0x0080
+        30 => 0x0100
+        31 => 0x0200
+        20 => 0x0400
+        26 => 0x0800
+        22 => 0x1000
+        27 => 0x2000
+        29 => 0x4000
+        4 => 0x8000
+        _ => 0
+    }
+}
+
+const BUTTONS: [u16; 16] = [0x4000, 0x2000, 0x8000, 0x1000, 1, 0, 8, 2, 4, 0x400, 0x800, 0x10, 0x40, 0x80, 0x20, 0]
+
+@overflow(wrap)
+fn play(mut m: M, d: Vec<std.ReadMap>, card: str) needs { Sdl, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = Sdl.init(0x2030)
+    defer Sdl.quit()
+    let win = Sdl.window(c"Platelet", 0x2FFF_0000, 0x2FFF_0000, 960, 720, 0x20)
+    let ren = Sdl.renderer(win, -1, 0)
+    let _ = Sdl.logical(ren, 640, 480)
+    // VRAM already is a 1555 picture, so it goes to the screen as it is; only film frames need the second texture.
+    let t15 = Sdl.texture(ren, 0x1557_1002, 1, 640, 512)
+    let t24 = Sdl.texture(ren, 0x1710_1803, 1, 640, 512)
+    let spec: [u8; 32] = [0; 32]
+    spec[0] = 0x44
+    spec[1] = 0xAC
+    spec[4] = 0x10
+    spec[5] = 0x80
+    spec[6] = 2
+    spec[9] = 2
+    let dev = Sdl.audio(.None, 0, spec, .None, 0)
+    if dev != 0 { Sdl.pause(dev, 0) }
+    let e: [u8; 64] = [0; 64]
+    let fast = false
+    let full = false
+    let due = std.perf.now_ns()
+    let quit = false
+    while !quit {
+        while Sdl.poll(mut e) != 0 {
+            let kind = e32(e, 0)
+            let on = kind == 0x300 || kind == 0x651
+            match kind {
+                0x100 => { quit = true }
+                0x300 | 0x301 => {
+                    let c = e32(e, 16)
+                    if c == 41 { quit = true }
+                    if c == 43 { fast = on }
+                    if c == 68 && on && e[13] == 0 {
+                        full = !full
+                        let _ = Sdl.fullscreen(win, if full { 0x1001 } else { 0 })
+                    }
+                    m.pad = if on { m.pad & ~key(c) } else { m.pad | key(c) }
+                }
+                0x651 | 0x652 => {
+                    let b = BUTTONS[(e[12] & 15).to_u64()].to_u32()
+                    m.pad = if on { m.pad & ~b } else { m.pad | b }
+                }
+                0x650 => {
+                    let v = (e32(e, 16) & 0xFFFF).to_i16().to_i32()
+                    let (lo, hi): (u32, u32) = match e[12] {
+                        0 => (0x80, 0x20)
+                        1 => (0x10, 0x40)
+                        4 => (0, 0x100)
+                        5 => (0, 0x200)
+                        _ => (0, 0)
+                    }
+                    m.pad |= lo | hi
+                    if v < -16000 { m.pad &= ~lo }
+                    if v > 16000 { m.pad &= ~hi }
+                }
+                0x653 => { let _ = Sdl.joystick(e32(e, 8).to_i32()) }
+                _ => {}
+            }
+        }
+        run(mut m, d)
+        if !fast || m.frames % 8 == 0 {
+            let (at, w, h) = screen(m)
+            let _ = Sdl.clear(ren)
+            if !m.doff {
+                let deep = (m.dmode & 0x10) != 0
+                let tex = if deep { t24 } else { t15 }
+                let src: [i32; 4] = [0, 0, w.to_i32(), h.to_i32()]
+                let _ = Sdl.update(tex, .Some(src), m.vram[at.to_u64()..524288], 2048)
+                let _ = Sdl.draw(ren, tex, src, .None)
+            }
+            Sdl.present(ren)
+        }
+        if dev != 0 && !fast { let _ = Sdl.queue(dev, m.out, m.outn * 4) }
+        m.outn = 0
+        if m.dirty && !card.is_empty() && m.frames % 30 == 0 {
+            m.dirty = false
+            std.sys.Fs.write(card, m.card.to_vec())?
+        }
+        // Sound sets the pace; without a sound card, the clock does.
+        if !fast {
+            if dev != 0 { while Sdl.queued(dev) > 44_100 * 4 / 20 { Sdl.delay(1) } } else {
+                due += 16_700_000
+                while std.perf.now_ns() < due { Sdl.delay(1) }
+            }
+        }
+    }
+    if m.dirty && !card.is_empty() { std.sys.Fs.write(card, m.card.to_vec())? }
+}

@@ -1,0 +1,562 @@
+/// The GPU: draws straight into VRAM as commands arrive. No dithering and no drawing time.
+namespace platelet
+
+/// CPU cycles for each 11 ticks of the dot clock, divided by 7.
+@overflow(wrap)
+pub fn dot_div(m: M) -> u64 {
+    if (m.dmode & 0x40) != 0 { return 7 }
+    match m.dmode & 3 {
+        0 => 10
+        1 => 8
+        2 => 5
+        _ => 4
+    }
+}
+
+@overflow(wrap)
+pub fn gpu_stat(m: M) -> u32 {
+    let s = 0x1C00_0000 | (m.tpage & 0x7FF) | (m.mset >> 4) | ((m.dmode & 0x3F) << 17) | ((m.dmode & 0x40) << 10) | (m.ddir << 29)
+    if m.mchk { s |= 0x1000 }
+    if m.doff { s |= 0x80_0000 }
+    if m.ddir != 0 { s |= 0x200_0000 }
+    let odd = if (m.dmode & 0x20) != 0 { m.field } else { m.line & 1 }
+    if m.line < 240 && odd != 0 { s |= 0x8000_0000 }
+    if m.field != 0 || (m.dmode & 0x20) == 0 { s |= 0x2000 }
+    s
+}
+
+@overflow(wrap)
+pub fn gpu_read(mut m: M) -> u32 {
+    if m.rj >= m.rh { return m.gread }
+    let v: u32 = 0
+    for k in 0..2u32 {
+        if m.rj < m.rh {
+            v |= m.vram[(((m.ry + m.rj) & 511) << 10) | ((m.rx + m.ri) & 1023)].to_u32() << (k * 16)
+            m.ri += 1
+            if m.ri == m.rw {
+                m.ri = 0
+                m.rj += 1
+            }
+        }
+    }
+    v
+}
+
+@overflow(wrap)
+pub fn gp1(mut m: M, v: u32) {
+    match (v >> 24) & 0x3F {
+        0 => {
+            m.gn = 0
+            m.gst = 0
+            m.doff = true
+            m.ddir = 0
+            m.dstart = 0
+            m.dmode = 0
+            m.dv = 0x4_0010
+            m.tpage = 0
+            m.twin = 0
+            m.mset = 0
+            m.mchk = false
+            for i in 0..3u32 { m.carea[i] = 0 }
+            clip(mut m)
+        }
+        1 => {
+            m.gn = 0
+            m.gst = 0
+        }
+        3 => { m.doff = (v & 1) != 0 }
+        4 => { m.ddir = v & 3 }
+        5 => { m.dstart = v & 0x7_FFFF }
+        6 => { m.dh = v & 0xFF_FFFF }
+        7 => { m.dv = v & 0xF_FFFF }
+        8 => { m.dmode = v & 0xFF }
+        0x10 => match v & 15 {
+            2 => { m.gread = m.twin }
+            3 | 4 | 5 => { m.gread = m.carea[(v & 15) - 3] }
+            7 => { m.gread = 2 }
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+fn clip(mut m: M) {
+    m.cx0 = (m.carea[0] & 1023).to_i32()
+    m.cy0 = ((m.carea[0] >> 10) & 511).to_i32()
+    m.cx1 = (m.carea[1] & 1023).to_i32() + 1
+    m.cy1 = ((m.carea[1] >> 10) & 511).to_i32() + 1
+    m.ox = ((m.carea[2] << 21).to_i32()) >> 21
+    m.oy = ((m.carea[2] << 10).to_i32()) >> 21
+}
+
+/// Words in a command.
+@overflow(wrap)
+fn words(op: u32) -> u32 {
+    let tex: u32 = (op >> 2) & 1
+    match op >> 5 {
+        0 => if op == 2 { 3 } else { 1 }
+        1 => {
+            let n: u32 = if (op & 8) != 0 { 4 } else { 3 }
+            if (op & 16) != 0 { n * (2 + tex) } else { 1 + n * (1 + tex) }
+        }
+        2 => if (op & 16) != 0 { 4 } else { 3 }
+        3 => 2 + tex + (if (op & 0x18) == 0 { 1 } else { 0 })
+        4 => 4
+        5 | 6 => 3
+        _ => 1
+    }
+}
+
+@overflow(wrap)
+pub fn gp0(mut m: M, w: u32) {
+    if m.gst == 1 {
+        upload(mut m, w)
+        return
+    }
+    if m.gst == 2 {
+        polyline(mut m, w)
+        return
+    }
+    if m.gn == 0 { m.gneed = words(w >> 24) }
+    m.gb[m.gn & 15] = w
+    m.gn += 1
+    if m.gn < m.gneed { return }
+    m.gn = 0
+    let c = m.gb[0]
+    let op = c >> 24
+    match op >> 5 {
+        0 => { if op == 2 { fill(mut m) } }
+        1 => polygon(mut m, op)
+        2 => {
+            let g = (op & 16) != 0
+            m.vc[0] = c
+            m.vc[1] = if g { m.gb[2] } else { c }
+            let end = if g { m.gb[3] } else { m.gb[2] }
+            segment(mut m, m.gb[1], end, (op & 2) != 0)
+            m.gb[1] = end
+            if (op & 8) != 0 { m.gst = 2 }
+        }
+        3 => sprite(mut m, op)
+        4 => copy(mut m)
+        5 => {
+            m.xx = m.gb[1] & 1023
+            m.xy = (m.gb[1] >> 16) & 511
+            m.xw = ((m.gb[2] - 1) & 1023) + 1
+            m.xh = (((m.gb[2] >> 16) - 1) & 511) + 1
+            m.xi = 0
+            m.xj = 0
+            m.gst = 1
+        }
+        6 => {
+            m.rx = m.gb[1] & 1023
+            m.ry = (m.gb[1] >> 16) & 511
+            m.rw = ((m.gb[2] - 1) & 1023) + 1
+            m.rh = (((m.gb[2] >> 16) - 1) & 511) + 1
+            m.ri = 0
+            m.rj = 0
+        }
+        _ => match op {
+            0xE1 => { m.tpage = c & 0x3FFF }
+            0xE2 => { m.twin = c & 0xF_FFFF }
+            0xE3 | 0xE4 | 0xE5 => {
+                m.carea[op - 0xE3] = c & 0xFF_FFFF
+                clip(mut m)
+            }
+            0xE6 => {
+                m.mset = (c & 1) << 15
+                m.mchk = (c & 2) != 0
+            }
+            _ => {}
+        }
+    }
+}
+
+@overflow(wrap)
+fn upload(mut m: M, w: u32) {
+    let y = ((m.xy + m.xj) & 511) << 10
+    for k in 0..2u32 {
+        let i = y | ((m.xx + m.xi) & 1023)
+        if !m.mchk || m.vram[i] < 0x8000 { m.vram[i] = ((w >> (k * 16)) | m.mset).to_u16() }
+        m.xi += 1
+        if m.xi == m.xw {
+            m.xi = 0
+            m.xj += 1
+            y = ((m.xy + m.xj) & 511) << 10
+            if m.xj == m.xh {
+                m.gst = 0
+                return
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn fill(mut m: M) {
+    let c = rgb15(m.gb[0])
+    let x = m.gb[1] & 0x3F0
+    let y = (m.gb[1] >> 16) & 511
+    let w = ((m.gb[2] & 1023) + 15) & ~15
+    let h = (m.gb[2] >> 16) & 511
+    for j in 0..h {
+        let row = ((y + j) & 511) << 10
+        for i in 0..w { m.vram[row | ((x + i) & 1023)] = c.to_u16() }
+    }
+}
+
+@overflow(wrap)
+fn copy(mut m: M) {
+    let w = ((m.gb[3] - 1) & 1023) + 1
+    let h = (((m.gb[3] >> 16) - 1) & 511) + 1
+    let (sx, sy) = (m.gb[1] & 1023, m.gb[1] >> 16)
+    let (dx, dy) = (m.gb[2] & 1023, m.gb[2] >> 16)
+    for j in 0..h {
+        let s = ((sy + j) & 511) << 10
+        let d = ((dy + j) & 511) << 10
+        for i in 0..w {
+            let k = d | ((dx + i) & 1023)
+            if !m.mchk || m.vram[k] < 0x8000 { m.vram[k] = m.vram[s | ((sx + i) & 1023)] | m.mset.to_u16() }
+        }
+    }
+}
+
+@overflow(wrap) @inline(always)
+fn rgb15(c: u32) -> u32 { ((c >> 3) & 31) | ((c >> 6) & 0x3E0) | ((c >> 9) & 0x7C00) }
+
+/// Mix two 15-bit colours, all three channels in one register.
+@overflow(wrap) @inline(always)
+fn blend(b0: u32, f0: u32, mode: u32) -> u32 {
+    let b = b0 & 0x7FFF
+    let f = f0 & 0x7FFF
+    if mode == 0 { return ((b + f) - ((b ^ f) & 0x421)) >> 1 }
+    if mode == 2 {
+        let d = b - f + 0x10_8420
+        let k = (d - ((b ^ f) & 0x10_8420)) & 0x10_8420
+        return (d - k) & (k - (k >> 5)) & 0x7FFF
+    }
+    let g = if mode == 3 { (f >> 2) & 0x1CE7 } else { f }
+    let s = b + g
+    let k = (s - ((b ^ g) & 0x8421)) & 0x8420
+    ((s - k) | (k - (k >> 5))) & 0x7FFF
+}
+
+/// One row of pixels: where it starts, and how colour and texture position change along it.
+@derive(Copy)
+struct Row {
+    di: u32, n: u32,
+    r: i32, g: i32, b: i32, u: i32, v: i32,
+    dr: i32, dg: i32, db: i32, du: i32, dv: i32,
+    px: u32, py: u32, clut: u32,
+    ua: u32, uo: u32, va: u32, vo: u32,
+    mode: u32, mset: u32, mchk: bool, semi: bool
+}
+
+/// `T` is the texture depth (0 none, 1 to 3 for 4, 8 and 15 bits), `S` shaded, `X` blending or mask checks.
+/// Called with constants only, so each use becomes its own tight loop.
+@overflow(wrap) @inline(always)
+fn row_as(mut m: M, w: Row, T: u32, S: bool, X: bool) {
+    let (r, g, b, u, v) = (w.r, w.g, w.b, w.u, w.v)
+    let flat = (w.r >> 19).to_u32() | ((w.g >> 19).to_u32() << 5) | ((w.b >> 19).to_u32() << 10)
+    for i in 0..w.n {
+        let c: u32 = flat
+        let show = true
+        if T != 0 {
+            let tu = ((u >> 16).to_u32() & w.ua) | w.uo
+            let tv = (((v >> 16).to_u32() & w.va) | w.vo) + w.py
+            let line = (tv & 511) << 10
+            c = if T == 1 {
+                let t = m.vram[line | ((w.px + (tu >> 2)) & 1023)].to_u32()
+                m.vram[(w.clut + ((t >> ((tu & 3) * 4)) & 15)) & 0x7_FFFF].to_u32()
+            } else if T == 2 {
+                let t = m.vram[line | ((w.px + (tu >> 1)) & 1023)].to_u32()
+                m.vram[(w.clut + ((t >> ((tu & 1) * 8)) & 255)) & 0x7_FFFF].to_u32()
+            } else { m.vram[line | ((w.px + tu) & 1023)].to_u32() }
+            show = c != 0
+            if S {
+                let cr = std.num.min(((c & 31) * ((r >> 16) & 255).to_u32()) >> 7, 31)
+                let cg = std.num.min((((c >> 5) & 31) * ((g >> 16) & 255).to_u32()) >> 7, 31)
+                let cb = std.num.min((((c >> 10) & 31) * ((b >> 16) & 255).to_u32()) >> 7, 31)
+                c = (c & 0x8000) | cr | (cg << 5) | (cb << 10)
+            }
+            u += w.du
+            v += w.dv
+        } else if S { c = ((r >> 19) & 31).to_u32() | (((g >> 19) & 31).to_u32() << 5) | (((b >> 19) & 31).to_u32() << 10) }
+        if S {
+            r += w.dr
+            g += w.dg
+            b += w.db
+        }
+        let k = (w.di + i) & 0x7_FFFF
+        if X {
+            let old = m.vram[k].to_u32()
+            if w.mchk && old >= 0x8000 { show = false }
+            if w.semi && (T == 0 || (c & 0x8000) != 0) { c = blend(old, c, w.mode) | (c & 0x8000) }
+        }
+        if show { m.vram[k] = (c | w.mset).to_u16() }
+    }
+}
+
+@inline(never)
+fn row(mut m: M, w: Row, kind: u32) {
+    match kind {
+        0 => row_as(mut m, w, 0, false, false)
+        1 => row_as(mut m, w, 0, false, true)
+        2 => row_as(mut m, w, 0, true, false)
+        3 => row_as(mut m, w, 0, true, true)
+        4 => row_as(mut m, w, 1, false, false)
+        5 => row_as(mut m, w, 1, false, true)
+        6 => row_as(mut m, w, 1, true, false)
+        7 => row_as(mut m, w, 1, true, true)
+        8 => row_as(mut m, w, 2, false, false)
+        9 => row_as(mut m, w, 2, false, true)
+        10 => row_as(mut m, w, 2, true, false)
+        11 => row_as(mut m, w, 2, true, true)
+        12 => row_as(mut m, w, 3, false, false)
+        13 => row_as(mut m, w, 3, false, true)
+        14 => row_as(mut m, w, 3, true, false)
+        _ => row_as(mut m, w, 3, true, true)
+    }
+}
+
+/// Everything about a row that the whole shape shares.
+@overflow(wrap)
+fn setup(m: M, op: u32, clut: u32) -> Row {
+    let mu = (m.twin & 31) << 3
+    let mv = ((m.twin >> 5) & 31) << 3
+    Row {
+        di: 0, n: 0, r: 0, g: 0, b: 0, u: 0, v: 0, dr: 0, dg: 0, db: 0, du: 0, dv: 0,
+        px: (m.tpage & 15) << 6, py: (m.tpage & 16) << 4,
+        clut: ((clut & 0x3F) << 4) | (((clut >> 6) & 511) << 10),
+        ua: 255 & ~mu, uo: ((m.twin >> 10) & 31) << 3 & mu,
+        va: 255 & ~mv, vo: ((m.twin >> 15) & 31) << 3 & mv,
+        mode: (m.tpage >> 5) & 3, mset: m.mset, mchk: m.mchk, semi: (op & 2) != 0
+    }
+}
+
+@overflow(wrap)
+fn kind_of(m: M, op: u32, shaded: bool) -> u32 {
+    let k: u32 = 0
+    if (op & 4) != 0 { k = (std.num.min((m.tpage >> 7) & 3, 2) + 1) * 4 }
+    if shaded { k |= 2 }
+    if (op & 2) != 0 || m.mchk { k |= 1 }
+    k
+}
+
+@overflow(wrap)
+fn polygon(mut m: M, op: u32) {
+    let n: u32 = if (op & 8) != 0 { 4 } else { 3 }
+    let gour = (op & 16) != 0
+    let tex = (op & 4) != 0
+    let i: u32 = 0
+    for k in 0..n {
+        if k == 0 || gour {
+            m.vc[k] = m.gb[i & 15]
+            i += 1
+        } else { m.vc[k] = m.vc[0] }
+        let p = m.gb[i & 15]
+        i += 1
+        m.vx[k] = ((p << 21).to_i32() >> 21) + m.ox
+        m.vy[k] = ((p << 5).to_i32() >> 21) + m.oy
+        if tex {
+            m.vt[k] = m.gb[i & 15]
+            i += 1
+        }
+    }
+    if tex { m.tpage = (m.tpage & ~0x9FF) | ((m.vt[1] >> 16) & 0x9FF) }
+    let raw = tex && (op & 1) != 0
+    let w = setup(m, op, m.vt[0] >> 16)
+    let plain = !gour && (m.vc[0] & 0xFF_FFFF) == 0x80_8080
+    let kind = kind_of(m, op, if tex { !raw && !plain } else { gour })
+    triangle(mut m, w, kind, 0, 1, 2)
+    if n == 4 { triangle(mut m, w, kind, 1, 2, 3) }
+}
+
+@overflow(wrap) @inline(always)
+fn chan(c: u32, i: u32) -> f64 { ((c >> (i * 8)) & 255).to_f64() }
+
+@overflow(wrap)
+fn triangle(mut m: M, w0: Row, kind: u32, p: u32, q: u32, s: u32) {
+    let (x0, y0) = (m.vx[p & 3], m.vy[p & 3])
+    let (x1, y1) = (m.vx[q & 3], m.vy[q & 3])
+    let (x2, y2) = (m.vx[s & 3], m.vy[s & 3])
+    let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+    if area == 0 { return }
+    let lo = std.num.min(y0, std.num.min(y1, y2))
+    let hi = std.num.max(y0, std.num.max(y1, y2))
+    let le = std.num.min(x0, std.num.min(x1, x2))
+    let ri = std.num.max(x0, std.num.max(x1, x2))
+    if hi - lo > 511 || ri - le > 1023 { return }
+    let ya = std.num.max(lo, m.cy0)
+    let yb = std.num.min(hi, m.cy1)
+    if ya >= yb || ri <= m.cx0 || le >= m.cx1 { return }
+    let w = w0
+    // How much each value changes per pixel right and per line down, in 16.16.
+    let k = 65536.0 / area.to_f64()
+    let gx = [0i32; 5]
+    let gy = [0i32; 5]
+    let g0 = [0i32; 5]
+    let (ax, ay) = ((x1 - x0).to_f64() * k, (y1 - y0).to_f64() * k)
+    let (bx, by) = ((x2 - x0).to_f64() * k, (y2 - y0).to_f64() * k)
+    let from: u32 = if (kind & 2) != 0 { 0 } else { 3 }
+    let to: u32 = if kind >= 4 { 5 } else { 3 }
+    for i in from..to {
+        let (v0, v1, v2) = if i < 3 {
+            (chan(m.vc[p & 3], i), chan(m.vc[q & 3], i), chan(m.vc[s & 3], i))
+        } else { (chan(m.vt[p & 3], i - 3), chan(m.vt[q & 3], i - 3), chan(m.vt[s & 3], i - 3)) }
+        gx[i] = ((v1 - v0) * by - (v2 - v0) * ay).to_i32()
+        gy[i] = ((v2 - v0) * ax - (v1 - v0) * bx).to_i32()
+        g0[i] = v0.to_i32() * 65536 + 0x8000
+    }
+    if (kind & 2) == 0 {
+        let c = m.vc[p & 3]
+        w.r = ((c & 255) << 16).to_i32()
+        w.g = (((c >> 8) & 255) << 16).to_i32()
+        w.b = (((c >> 16) & 255) << 16).to_i32()
+    }
+    w.dr = gx[0]
+    w.dg = gx[1]
+    w.db = gx[2]
+    w.du = gx[3]
+    w.dv = gx[4]
+    // Walk down the edges. Each line takes its ends from the edges that cross it.
+    let xs = [x0, x1, x2]
+    let ys = [y0, y1, y2]
+    let ex = [0i32; 3]
+    let es = [0i32; 3]
+    for i in 0..3u32 {
+        let j: u32 = if i == 2 { 0 } else { i + 1 }
+        let dy = ys[j] - ys[i]
+        if dy != 0 {
+            es[i] = (xs[j] - xs[i]) * 65536 / dy
+            ex[i] = xs[i] * 65536 + (ya - ys[i]) * es[i]
+        }
+    }
+    for y in ya..yb {
+        let a: i32 = 0x7FFF_FFFF
+        let b: i32 = -0x8000_0000
+        for i in 0..3u32 {
+            let j: u32 = if i == 2 { 0 } else { i + 1 }
+            if (y >= ys[i]) != (y >= ys[j]) {
+                a = std.num.min(a, ex[i])
+                b = std.num.max(b, ex[i])
+            }
+            ex[i] += es[i]
+        }
+        let xa = std.num.max((a + 0xFFFF) >> 16, m.cx0)
+        let xb = std.num.min((b + 0xFFFF) >> 16, m.cx1)
+        if xa < xb {
+            let dx = xa - x0
+            let dy = y - y0
+            if (kind & 2) != 0 {
+                w.r = g0[0] + dx * gx[0] + dy * gy[0]
+                w.g = g0[1] + dx * gx[1] + dy * gy[1]
+                w.b = g0[2] + dx * gx[2] + dy * gy[2]
+            }
+            w.u = g0[3] + dx * gx[3] + dy * gy[3]
+            w.v = g0[4] + dx * gx[4] + dy * gy[4]
+            w.di = ((y.to_u32() & 511) << 10) | xa.to_u32()
+            w.n = (xb - xa).to_u32()
+            row(mut m, w, kind)
+        }
+    }
+}
+
+@overflow(wrap)
+fn sprite(mut m: M, op: u32) {
+    let c = m.gb[0]
+    let tex = (op & 4) != 0
+    let x = ((m.gb[1] << 21).to_i32() >> 21) + m.ox
+    let y = ((m.gb[1] << 5).to_i32() >> 21) + m.oy
+    let size = m.gb[if tex { 3u32 } else { 2 }]
+    let (sw, sh): (i32, i32) = match (op >> 3) & 3 {
+        0 => ((size & 1023).to_i32(), ((size >> 16) & 511).to_i32())
+        1 => (1, 1)
+        2 => (8, 8)
+        _ => (16, 16)
+    }
+    let w = setup(m, op, m.gb[2] >> 16)
+    w.r = ((c & 255) << 16).to_i32()
+    w.g = (((c >> 8) & 255) << 16).to_i32()
+    w.b = (((c >> 16) & 255) << 16).to_i32()
+    let xa = std.num.max(x, m.cx0)
+    let xb = std.num.min(x + sw, m.cx1)
+    if xa >= xb { return }
+    w.n = (xb - xa).to_u32()
+    w.du = 0x1_0000
+    w.u = ((m.gb[2] & 255).to_i32() + xa - x) << 16
+    let kind = kind_of(m, op, tex && (op & 1) == 0 && (c & 0xFF_FFFF) != 0x80_8080)
+    for j in std.num.max(y, m.cy0)..std.num.min(y + sh, m.cy1) {
+        w.v = (((m.gb[2] >> 8) & 255).to_i32() + j - y) << 16
+        w.di = (j.to_u32() << 10) | xa.to_u32()
+        row(mut m, w, kind)
+    }
+}
+
+/// The words of a polyline after its first segment.
+@overflow(wrap)
+fn polyline(mut m: M, w: u32) {
+    if (w & 0xF000_F000) == 0x5000_5000 {
+        m.gst = 0
+        m.gn = 0
+        return
+    }
+    let op = m.gb[0] >> 24
+    if (op & 16) != 0 && m.gn == 0 {
+        m.vc[0] = m.vc[1]
+        m.vc[1] = w
+        m.gn = 1
+        return
+    }
+    m.gn = 0
+    segment(mut m, m.gb[1], w, (op & 2) != 0)
+    m.gb[1] = w
+}
+
+@overflow(wrap)
+fn segment(mut m: M, a: u32, b: u32, semi: bool) {
+    let x0 = ((a << 21).to_i32() >> 21) + m.ox
+    let y0 = ((a << 5).to_i32() >> 21) + m.oy
+    let dx = ((b << 21).to_i32() >> 21) + m.ox - x0
+    let dy = ((b << 5).to_i32() >> 21) + m.oy - y0
+    let n = std.num.max(if dx < 0 { -dx } else { dx }, if dy < 0 { -dy } else { dy })
+    if n > 1023 { return }
+    let d = std.num.max(n, 1)
+    let w = setup(m, if semi { 2 } else { 0 }, 0)
+    w.n = 1
+    let kind = kind_of(m, if semi { 2 } else { 0 }, false)
+    let (ca, cb) = (m.vc[0], m.vc[1])
+    for i in 0..=n {
+        let x = x0 + (dx * i * 2 + (if dx < 0 { -d } else { d })) / (d * 2)
+        let y = y0 + (dy * i * 2 + (if dy < 0 { -d } else { d })) / (d * 2)
+        if x >= m.cx0 && x < m.cx1 && y >= m.cy0 && y < m.cy1 {
+            let mix: [i32; 3] = [0; 3]
+            for k in 0..3u32 {
+                let p = ((ca >> (k * 8)) & 255).to_i32()
+                let q = ((cb >> (k * 8)) & 255).to_i32()
+                mix[k] = (p + (q - p) * i / d) << 16
+            }
+            w.r = mix[0]
+            w.g = mix[1]
+            w.b = mix[2]
+            w.di = (y.to_u32() << 10) | x.to_u32()
+            row(mut m, w, kind)
+        }
+    }
+}
+
+/// The part of VRAM on screen: first halfword, width and height.
+@overflow(wrap)
+pub fn screen(m: M) -> (u32, u32, u32) {
+    let w: u32 = if (m.dmode & 0x40) != 0 { 368 } else {
+        match m.dmode & 3 {
+            0 => 256
+            1 => 320
+            2 => 512
+            _ => 640
+        }
+    }
+    let h = std.num.clamp(((m.dv >> 10) & 1023).to_i32() - (m.dv & 1023).to_i32(), 16, 256).to_u32()
+    if (m.dmode & 0x24) == 0x24 { h *= 2 }
+    let y = (m.dstart >> 10) & 511
+    (m.dstart & 0x7_FFFF, w, std.num.min(h, 512 - y))
+}
