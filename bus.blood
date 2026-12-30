@@ -48,104 +48,65 @@ pub fn Machine.write_bus(mut m: Machine, p: u32, v: u32, n: u32) {
     else if (p >> 12) == 0x1F801 { write_register(mut m, p & 0xFFF, v, n) }
 }
 
-// `p` is the low 12 bits of 0x1F801xxx.
+// Registers of the devices, below. `p` is the low 12 bits of an address, 0x1F801xxx.
 
 @overflow(wrap)
 priv fn read_register(mut m: Machine, p: u32, n: u32) -> u32 {
-    if p >= 0xC00 {
-        Spu.run(mut m)
-        let lo = Spu.read(m, p & 0x3FE)
-        return if n == 4 { lo | (Spu.read(m, (p & 0x3FE) + 2) << 16) } else { lo >> ((p & 1) * 8) }
-    }
-    if p >= 0x800 && p < 0x804 { return CdDrive.read(mut m, p & 3) }
-    let sh = (p & 3) * 8
-    let v: u32 = match p & 0xFFC {
+    let shift = (p & 3) * 8
+    let word: u32 = match p & 0xFFC {
         0x040 => { return m.sio.read() }
         0x044 => m.sio.status()
         0x048 => m.sio.mode | (m.sio.control << 16)
         0x04C => m.sio.baud << 16
         0x070 => m.irq_status
         0x074 => m.irq_mask
-        0x0F4 => {
-            let i = m.dma.registers[29]
-            let on = (i & 0x8000) != 0 || ((i & 0x80_0000) != 0 && ((i >> 24) & (i >> 16) & 0x7F) != 0)
-            i | (if on { 0x8000_0000 } else { 0 })
-        }
+        0x800 => { return CdDrive.read(mut m, p & 3) }
         0x810 => m.gpu.read()
         0x814 => m.look_at_gpu()
         0x820 => m.mdec.read()
         0x824 => m.mdec.status()
-        _ => {
-            if p >= 0x080 && p < 0x100 { m.dma.registers[((p - 0x80) >> 2) & 31] }
-            else if p >= 0x100 && p < 0x130 {
-                let i = (p >> 4) & 3
-                if i == 3 { return 0 }
-                Timer.sync(mut m, i)
-                match (p >> 2) & 3 {
-                    0 => m.timers[i].count
-                    1 => {
-                        let v = m.timers[i].mode | 0x400
-                        m.timers[i].mode &= ~0x1800
-                        v
-                    }
-                    _ => m.timers[i].target
-                }
-            } else { 0 }
+        _ if p >= 0x080 && p < 0x100 => m.dma.read((p - 0x80) >> 2)
+        _ if p >= 0x100 && p < 0x130 => Timer.read(mut m, (p - 0x100) >> 4, (p >> 2) & 3)
+        _ if p >= 0xC00 => {
+            Spu.run(mut m)
+            let half = Spu.read(m, p & 0x3FE)
+            return if n == 4 { half | (Spu.read(m, (p & 0x3FE) + 2) << 16) } else { half >> ((p & 1) * 8) }
         }
+        _ => 0
     }
-    v >> sh
+    word >> shift
 }
 
 @overflow(wrap)
-priv fn write_register(mut m: Machine, p: u32, v0: u32, n: u32) {
-    if p >= 0xC00 {
-        Spu.write(mut m, p & 0x3FE, v0 & 0xFFFF)
-        if n == 4 { Spu.write(mut m, (p & 0x3FE) + 2, v0 >> 16) }
-        return
-    }
-    if p >= 0x800 && p < 0x804 {
-        CdDrive.write(mut m, p & 3, v0 & 0xFF)
-        return
-    }
-    let sh = (p & 3) * 8
-    let v = v0 << sh
+priv fn write_register(mut m: Machine, p: u32, v: u32, n: u32) {
+    let shift = (p & 3) * 8
+    let word = v << shift
     match p & 0xFFC {
-        0x040 => Sio.write(mut m, v0 & 0xFF)
-        0x048 => { if sh != 0 { m.sio.control(v0 & 0xFFFF) } else { m.sio.mode = v0 & 0xFFFF } }
-        0x04C => { m.sio.baud = v >> 16 }
-        0x070 => { m.irq_status &= v | (if n == 4 { 0 } else { ~(0xFFFF << sh) }) }
+        0x040 => Sio.write(mut m, v & 0xFF)
+        0x048 => { if shift != 0 { m.sio.control(v & 0xFFFF) } else { m.sio.mode = v & 0xFFFF } }
+        0x04C => { m.sio.baud = word >> 16 }
+        // Writing a 0 takes away a request.
+        0x070 => { m.irq_status &= merge(0xFFFF_FFFF, p, v, n) }
         0x074 => {
-            m.irq_mask = v & 0x7FF
+            m.irq_mask = word & 0x7FF
             m.kick()
         }
-        0x810 => m.gpu.gp0(v)
-        0x814 => m.gpu.gp1(v)
-        0x820 => Mdec.write(mut m, v)
-        0x824 => m.mdec.control(v)
-        _ => {
-            if p >= 0x080 && p < 0x100 {
-                let reg = (p - 0x80) >> 2
-                if n == 4 { Dma.write(mut m, reg, v) } else {
-                    let mask: u32 = (if n == 1 { 0xFF } else { 0xFFFF }) << sh
-                    let keep = if reg == 29 { m.dma.registers[29] & 0xFF_FFFF } else { m.dma.registers[reg & 31] }
-                    Dma.write(mut m, reg, (keep & ~mask) | (v & mask))
-                }
-            } else if p >= 0x100 && p < 0x130 {
-                let i = (p >> 4) & 3
-                if i == 3 { return }
-                Timer.sync(mut m, i)
-                match (p >> 2) & 3 {
-                    0 => { m.timers[i].count = v & 0xFFFF }
-                    1 => {
-                        m.timers[i].mode = v & 0x3FF
-                        m.timers[i].count = 0
-                        m.timers[i].synced_at = m.clock
-                        m.timers[i].fired = false
-                    }
-                    _ => { m.timers[i].target = v & 0xFFFF }
-                }
-                m.schedule(EVENT_TIMER, 0)
-            }
+        0x800 => CdDrive.write(mut m, p & 3, v & 0xFF)
+        0x810 => m.gpu.gp0(word)
+        0x814 => m.gpu.gp1(word)
+        0x820 => Mdec.write(mut m, word)
+        0x824 => m.mdec.control(word)
+        _ if p >= 0x080 && p < 0x100 => {
+            let i = (p - 0x80) >> 2
+            // Without the bits that would change something if they were written again.
+            let old = if i == 29 { m.dma.interrupts & 0xFF_FFFF } else { m.dma.read(i) }
+            Dma.write(mut m, i, merge(old, p, v, n))
         }
+        _ if p >= 0x100 && p < 0x130 => Timer.write(mut m, (p - 0x100) >> 4, (p >> 2) & 3, word)
+        _ if p >= 0xC00 => {
+            Spu.write(mut m, p & 0x3FE, v & 0xFFFF)
+            if n == 4 { Spu.write(mut m, (p & 0x3FE) + 2, v >> 16) }
+        }
+        _ => {}
     }
 }

@@ -14,6 +14,36 @@ pub struct Timer {
     pub fired: bool
 }
 
+/// Register `register` of timer `i`: 0 the count, 1 the mode, 2 the target.
+pub fn Timer.read(mut m: Machine, i: u32, register: u32) -> u32 {
+    Timer.sync(mut m, i)
+    match register {
+        0 => m.timers[i].count
+        1 => {
+            // Looking at the mode clears the two bits that say what the timer has reached.
+            let mode = m.timers[i].mode
+            m.timers[i].mode &= ~0x1800
+            mode | 0x400
+        }
+        _ => m.timers[i].target
+    }
+}
+
+pub fn Timer.write(mut m: Machine, i: u32, register: u32, v: u32) {
+    Timer.sync(mut m, i)
+    match register {
+        0 => { m.timers[i].count = v & 0xFFFF }
+        1 => {
+            m.timers[i].mode = v & 0x3FF
+            m.timers[i].count = 0
+            m.timers[i].synced_at = m.clock
+            m.timers[i].fired = false
+        }
+        _ => { m.timers[i].target = v & 0xFFFF }
+    }
+    m.schedule(EVENT_TIMER, 0)
+}
+
 /// Cycles for each 11 ticks, or 0 for a timer that stands still.
 @overflow(wrap)
 priv fn Timer.rate(m: Machine, i: u32) -> u64 {

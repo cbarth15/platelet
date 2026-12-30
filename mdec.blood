@@ -73,7 +73,7 @@ pub fn Mdec.write(mut m: Machine, w: u32) {
             m.mdec.decode()
             if m.mdec.dma_waiting {
                 m.mdec.dma_waiting = false
-                Dma.start(mut m, 1)
+                Dma.start(mut m, DMA_FROM_MDEC)
             }
         }
         2 => { for i in 0..std.num.min(m.mdec.input_len, 64) {

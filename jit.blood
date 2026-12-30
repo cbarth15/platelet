@@ -77,13 +77,13 @@ priv const GTE_DATA_AT: u32 = 24
 priv const GTE_CONTROL_AT: u32 = 152
 priv const SCRATCHPAD_AT: u32 = 280
 priv const RAM_AT: u32 = 1304
-/// Fixed code at the start: why a block was left. An empty table entry is 0, "not compiled yet".
+/// Places in the fixed code at the start: why a block was left. An empty table entry is 0, "not compiled yet".
 priv const EXIT_MISS: u64 = 0
 priv const EXIT_TIME: u64 = 20
 priv const EXIT_STEP: u64 = 24
 priv const EXIT_LOOP: u64 = 31
 priv const ENTER: u64 = 38
-priv const START: [u8; 74] = [
+priv const FIXED_CODE: [u8; 74] = [
     // EXIT_MISS: mov eax, 2
     0xB8, 2, 0, 0, 0,
     // All exits end here. mov [rbx + 12], r15d; pop r15, r14, r13, r12, rbp, rbx; ret
@@ -148,7 +148,7 @@ pub fn Recompiler.start(mut jit: Recompiler) needs { Sys } {
     if Sys.is_x86() == 0 { return }
     jit.base = Sys.address(mut jit.code, 0, 0)
     jit.enabled = Sys.protect(jit.base, CODE_SIZE, 7) == 0
-    jit.put(START)
+    jit.put(FIXED_CODE)
     jit.cold_cursor = HOT_SIZE
 }
 
@@ -646,7 +646,7 @@ priv fn compile(mut m: Machine) {
     if m.jit.cursor > HOT_SIZE - 0x4000 || m.jit.cold_cursor > CODE_SIZE - 0x4000 || m.jit.block_count == 16384 {
         for i in 0..655360u32 { m.jit.table[i] = 0 }
         m.jit.block_count = 0
-        m.jit.cursor = START.len()
+        m.jit.cursor = FIXED_CODE.len()
         m.jit.cold_cursor = HOT_SIZE
     }
     m.jit.cursor = (m.jit.cursor + 15) & ~15
