@@ -1,0 +1,165 @@
+/// Compares Platelet with a real console: runs the programs of ps1-tests in `platelet-bench`, and checks the text that
+/// they print and the video memory that they leave behind against the recordings that come with them.
+///
+///   blood run -- BENCH BIOS TESTS_DIR [FILTER [platelet's own options]]
+namespace console_tests
+
+const FRAMES: str = "900"
+/// How many tests run at once.
+const WIDTH: u64 = 16
+/// Video memory: 1024 by 512 pixels of 16 bits.
+const W: u64 = 1024
+const H: u64 = 512
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let a = std.os.args()
+        if a.len() < 3 {
+            std.sys.Stdio.eprintln("usage: blood run -- BENCH BIOS TESTS_DIR [FILTER [OPTIONS]]")
+            return 2
+        }
+        for p in a[..3] {
+            if !std.sys.Fs.exists(p)? {
+                std.sys.Stdio.eprintln("not found: $p")
+                return 2
+            }
+        }
+        let programs: Vec<str> = []
+        find(a[2], mut programs)?
+        programs.sort()
+        let filter = if a.len() > 3 { a[3].clone() } else { "" }
+        let picked: Vec<str> = []
+        for p in programs { if p.contains(filter) { picked.push(p.clone()) } }
+
+        let work = std.path.join(std.sys.temp_dir(), "platelet-tests-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(work)?
+        let runs: Vec<std.sys.Command> = []
+        for i in 0..picked.len() {
+            let c = std.sys.command(a[0])
+            for x in [FRAMES, "$work/$i", "-", "--bios", a[1].clone(), "--card", "$work/$i.mcd", "--tty"] { std.sys.arg(mut c, x) }
+            if a.len() > 4 { for x in a[4..] { std.sys.arg(mut c, x) } }
+            std.sys.arg(mut c, picked[i])
+            runs.push(c)
+        }
+        let done = std.sys.run_batch(runs, WIDTH)?
+
+        let (pass, fail, none, crash): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        for i in 0..picked.len() {
+            let name = std.path.relative(a[2], picked[i])
+            let (word, detail) = if done[i].status != (std.sys.Exit.Code { code: 0 }) { ("CRASH", done[i].stderr.clone()) } else {
+                judge(picked[i], done[i].stdout, "$work/$i.vram")?
+            }
+            match word {
+                "PASS" => { pass += 1 }
+                "FAIL" => { fail += 1 }
+                "CRASH" => { crash += 1 }
+                _ => { none += 1 }
+            }
+            let line = ""
+            std.text.push_pad_end(mut line, word, 7, std.text.Char(' '))
+            std.text.push_pad_end(mut line, name[..name.len() - 4], 48, std.text.Char(' '))
+            std.sys.Stdio.write_out("${std.text.trim_end("$line $detail")}\n")?
+        }
+        std.sys.Fs.remove_tree(work)?
+        std.sys.Stdio.write_out("\n$pass pass, $fail fail, $crash crash, $none without a recording\n")?
+        if crash > 0 { 1 } else { 0 }
+    }
+}
+
+/// Every .exe below a folder.
+fn find(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let p = std.path.join(dir, e.name)
+        if e.kind is .Dir { find(p, mut out)? } else if p.ends_with(".exe") { out.push(p) }
+    }
+}
+
+/// Compare one test with its recordings. It passes if all of the text is there, and if either the whole video memory
+/// or the visible picture is exact.
+fn judge(exe: str, printed: str, vram: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(exe) ?? "."
+    let (good, detail) = (true, "")
+    let log = std.path.join(dir, "psx.log")
+    if std.sys.Fs.exists(log)? {
+        let want = lines(std.text.from_utf8_lossy(std.sys.Fs.read(log)?))
+        let n = in_order(want, lines(printed))
+        good = n == want.len()
+        detail.push("TTY $n/${want.len()} ")
+    }
+    // Some folders hold a test in two colour depths, with a picture for each.
+    let picture = std.path.join(dir, "vram.png")
+    for depth in ["15bit", "24bit"] {
+        if exe.contains(depth) && !std.sys.Fs.exists(picture)? { picture = std.path.join(dir, "vram-$depth.png") }
+    }
+    if std.sys.Fs.exists(picture)? {
+        let file = std.sys.Fs.read(picture)?
+        let real = image.decode(file, image.Caps {}) catch { e => { return ("FAIL", "$detail$picture: $e") } }
+        let ours = std.sys.Fs.read(vram)?
+        let (all, screen) = (same(real, ours, W, H), same(real, ours, 320, 240))
+        good = good && (all == W * H || screen == 320 * 240)
+        detail.push("VRAM ${percent(all, W * H)} screen ${percent(screen, 320 * 240)}")
+    }
+    (if detail.is_empty() { "NO REF" } else if good { "PASS" } else { "FAIL" }, detail)
+}
+
+/// The lines that say something. Some recordings start each line with "% ".
+fn lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.split("\n") {
+        let s = std.text.trim_end(l)
+        let skip: u64 = if s.starts_with("% ") { 2 } else if s.starts_with("%") { 1 } else { 0 }
+        if skip < s.len() { out.push(s[skip..].clone()) }
+    }
+    out
+}
+
+/// How many of the wanted lines were printed, in the same order. Other lines may come between them.
+fn in_order(want: [str], got: [str]) -> u64 {
+    let (n, at): (u64, u64) = (0, 0)
+    for w in want {
+        for i in at..got.len() {
+            if got[i] == w {
+                n += 1
+                at = i + 1
+                break
+            }
+        }
+    }
+    n
+}
+
+/// How many pixels of the top left `w` by `h` are the same, in the console's 15-bit colours.
+fn same(real: image.Image, ours: [u8], w: u64, h: u64) -> u64 {
+    let n: u64 = 0
+    if real.w.to_u64() < w || real.h.to_u64() < h || ours.len() < W * H * 2 { return 0 }
+    for y in 0..h {
+        for x in 0..w {
+            let (p, o) = ((y * real.w.to_u64() + x) * 4, (y * W + x) * 2)
+            let (r, g, b) = (real.pixels[p].to_u32() >> 3, real.pixels[p + 1].to_u32() >> 3, real.pixels[p + 2].to_u32() >> 3)
+            let v = (ours[o].to_u32() | (ours[o + 1].to_u32() << 8)) & 0x7FFF
+            if v == (r | (g << 5) | (b << 10)) { n += 1 }
+        }
+    }
+    n
+}
+
+/// "99.985%", rounded down, so that only an exact match says 100.
+fn percent(n: u64, of: u64) -> str {
+    let k = n * 100_000 / of
+    let s = "${k / 1000}."
+    std.text.push_u64_pad_start(mut s, k % 1000, 3, std.text.Char('0'))
+    "$s%"
+}
+
+test "text has to appear in order, with anything in between" {
+    let want = lines("% one\r\n%two\n\nthree  \n")
+    assert want == ["one", "two", "three"]
+    assert in_order(want, ["zero", "one", "noise", "two", "three"]) == 3
+    assert in_order(want, ["two", "one", "three"]) == 2
+}
+
+test "percentages are rounded down" {
+    assert percent(W * H, W * H) == "100.000%"
+    assert percent(W * H - 1, W * H) == "99.999%"
+    assert percent(1, 16) == "6.250%"
+}

@@ -1,4 +1,4 @@
-/// Tests of the parts that are plain arithmetic. `platelet-bench` is there for everything else.
+/// Tests of the parts that are plain arithmetic. Everything else is compared with a real console, by tests/main.blood.
 namespace platelet
 
 test "every value of a video block has a place of its own" {

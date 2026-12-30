@@ -81,10 +81,10 @@ differences in the picture.
 
 checks the plain arithmetic.
 
-    ./platelet-bench FRAMES PREFIX PRESSES [options] GAME
+    cd tests && blood run -- ../platelet-bench BIOS TESTS_DIR [FILTER]
 
-runs a game without a window at full speed, and saves the last picture, the video memory and the sound, to compare
-with the recordings in ps1-tests; `--tty` prints the text that a test writes. See `bench.blood`.
+compares it with the recordings of a real console in ps1-tests.
+`platelet-bench FRAMES PREFIX PRESSES [options] GAME` runs without a window at full speed; see `bench.blood`.
 
 ## License
 

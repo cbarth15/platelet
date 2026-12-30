@@ -18,6 +18,7 @@ permissions. Only open games that you trust.
 - Everything native that it can call is listed in `package.blood`, with the reason.
 - It doesn't use the network and doesn't start other programs. It reads the BIOS and the game, and writes memory cards
   (`.mcd`).
+- The test tool in `tests/` is a separate program. It starts `platelet-bench` and has no network access either.
 
 A game that gets out of the emulator, by reading or changing memory or files that it shouldn't, is a security problem.
 A game that glitches, hangs or doesn't start is not.

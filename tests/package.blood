@@ -1,0 +1,10 @@
+/// The console tests, a program of their own so that nothing here ends up in Platelet.
+Package {
+    name: "console_tests"
+    version: "0.1.0"
+    entry: "console_tests.main"
+    toolchain: "0.0.28"
+    // Reads the tests and starts platelet-bench. No network.
+    caps: [.Fs, .Process, .Env, .Stdio]
+    deps: [Dep { name: "image", source: .Blood }]
+}
