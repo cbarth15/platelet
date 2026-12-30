@@ -50,6 +50,9 @@ pub extern service Sys {
     fn protect(at: u64, size: u64, access: i32) -> i32 = "mprotect"
     /// `memmove` of nothing, for the address it returns.
     fn address(@ptr mut of: [u8], from: u64, size: u64) -> u64 = "memmove"
+    /// `path` ends in a 0.
+    fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open"
+    fn seek(file: i32, offset: i64, from: i32) -> i64 fails { std.os.Errno } = "lseek"
     fn read_at(file: i32, @ptr mut to: [u8], size: u64, offset: i64) -> i64 = "pread"
     /// Only x86 processors have SSE2; any other gets the interpreter.
     fn is_x86() -> i32 = "SDL_HasSSE2"

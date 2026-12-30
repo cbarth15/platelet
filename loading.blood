@@ -34,7 +34,7 @@ priv fn Machine.load_bios(mut m: Machine, path: str) needs { std.sys.Fs } fails 
     for i in 0..131072u32 { m.cpu.ram[BIOS_AT | i] = word_at(bytes, i.to_u64() * 4) }
 }
 
-priv fn Machine.load_game(mut m: Machine, path: str) needs { std.sys.Fs } fails { Error } {
+priv fn Machine.load_game(mut m: Machine, path: str) needs { Sys, std.sys.Fs } fails { Error } {
     match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
         "cue" => m.cd.load_cue(path) catch { _ => fail Error { message: "Can't read this cue sheet, or a file it names: $path" } }
         "exe" => {
@@ -42,62 +42,71 @@ priv fn Machine.load_game(mut m: Machine, path: str) needs { std.sys.Fs } fails 
             m.program_len = m.program.copy_from(bytes).to_u32()
         }
         _ => {
-            m.cd.open_file(path) catch { _ => fail Error { message: "Can't open the game: $path" } }
+            m.cd.open_file(std.path.OsPath.from_str(path)) catch { _ => fail Error { message: "Can't open the game: $path" } }
             m.cd.track_count = 1
         }
     }
 }
 
-/// Add an image file to the end of the disc.
-priv fn CdDrive.open_file(mut cd: CdDrive, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Overflow } {
+/// Add an image file to the end of the disc. It stays open for as long as the program runs.
+priv fn CdDrive.open_file(mut cd: CdDrive, path: std.path.OsPath) needs { Sys } fails { std.os.Errno, std.Malformed, std.Overflow } {
     if cd.file_count == cd.files.len() { fail std.Overflow {} }
-    let file = std.sys.Fs.open(path, .Read)?
-    let stat = try std.sys.Fs.stat_fd(file)
-    // It stays open for as long as the program runs.
-    cd.files[cd.file_count] = std.os.into_raw(move file)
-    cd.leadout += (stat?.len / 2352).to_u32()
+    let file = Sys.open(path.to_cstr()?, std.os.O_RDONLY)?
+    cd.files[cd.file_count] = file
+    cd.leadout += (Sys.seek(file, 0, std.os.SEEK_END)? / 2352).to_u32()
     cd.file_count += 1
 }
 
-/// Read a cue sheet: one file for all tracks, or one for each.
-priv fn CdDrive.load_cue(mut cd: CdDrive, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let folder = std.path.parent(path) ?? ""
-    let sheet = std.sys.Fs.read_text(path)?
+/// Read a cue sheet: one file for all tracks, or one for each. The text in it can be in any encoding.
+@overflow(wrap)
+priv fn CdDrive.load_cue(mut cd: CdDrive, path: str) needs { Sys, std.sys.Fs } fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow } {
+    let folder = std.path.OsPath.from_str(std.path.parent(path) ?? "")
+    let sheet = std.sys.Fs.read(path)?
     // Where the current file begins on the disc, and where the gap before the next track does.
     let base: u32 = 0
     let gap: Option<u32> = .None
-    for line in sheet.lines() {
-        let words = line.split_whitespace()
-        if words.len() < 2 { continue }
-        match words[0] {
-            "FILE" => {
-                let quoted = line.split("\"")
-                base = cd.leadout
-                if quoted.len() < 2 { fail std.Malformed { at: 0 } }
-                cd.open_file(std.path.join(folder, quoted[1]))?
+    let at: u64 = 0
+    while at < sheet.len() {
+        let start = at
+        let end = std.bytes.next_line(sheet, mut at)
+        let line = std.bytes.trim_ascii(sheet[start..end])
+        if std.bytes.starts_with(line, b"FILE") {
+            // FILE "name" BINARY
+            let name = std.bytes.find_byte(line, 0, line.len(), '"') + 1
+            let name_end = std.bytes.rfind_byte(line, '"') ?? 0
+            if name_end < name { fail std.Malformed { at: 0 } }
+            base = cd.leadout
+            cd.open_file(folder.join(line[name..name_end]))?
+        } else if std.bytes.starts_with(line, b"TRACK") {
+            gap = .None
+        } else if std.bytes.starts_with(line, b"INDEX") {
+            // INDEX number minutes:seconds:frames
+            let column: u64 = 0
+            let index = next_number(line, mut column)
+            let minutes = next_number(line, mut column)
+            let seconds = next_number(line, mut column)
+            let offset = (minutes * 60 + seconds) * 75 + next_number(line, mut column)
+            if index == 0 { gap = .Some(base + offset) }
+            if index == 1 && cd.file_count > 0 && cd.track_count < 100 {
+                let start = base + offset
+                cd.tracks[cd.track_count] = Track { start, gap: gap ?? start, file: cd.file_count - 1, offset }
+                cd.track_count += 1
             }
-            "TRACK" => { gap = .None }
-            "INDEX" if words.len() > 2 => {
-                let offset = parse_time(words[2])?
-                if words[1] == "00" { gap = .Some(base + offset) }
-                if words[1] == "01" {
-                    if cd.file_count == 0 || cd.track_count == 100 { fail std.Overflow {} }
-                    let start = base + offset
-                    cd.tracks[cd.track_count] = Track { start, gap: gap ?? start, file: cd.file_count - 1, offset }
-                    cd.track_count += 1
-                }
-            }
-            _ => {}
         }
     }
     if cd.track_count == 0 { fail std.Malformed { at: 0 } }
 }
 
-/// The sectors in "minutes:seconds:frames".
-priv fn parse_time(text: str) -> u32 fails { std.Malformed, std.Overflow } {
-    let parts = text.split(":")
-    if parts.len() != 3 { fail std.Malformed { at: 0 } }
-    (std.num.parse_u32(parts[0])? * 60 + std.num.parse_u32(parts[1])?) * 75 + std.num.parse_u32(parts[2])?
+/// The next number in a line, or 0 if there is none.
+@overflow(wrap)
+priv fn next_number(line: [u8], mut at: u64) -> u32 {
+    while at < line.len() && !std.text.is_ascii_digit(line[at]) { at += 1 }
+    let number: u32 = 0
+    while at < line.len() && std.text.is_ascii_digit(line[at]) {
+        number = number * 10 + (line[at] - '0').to_u32()
+        at += 1
+    }
+    number
 }
 
 /// Save the memory card if something changed. If that fails, it's tried again the next time.
