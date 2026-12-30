@@ -280,8 +280,8 @@ struct Paint {
     tex: u32, shade: bool, semi: bool, mchk: bool, mode: u32,
     /// Where in VRAM the texture page and the palette start, and the texture window.
     page: u32, col: u32, clut: u32, keep: u64, put: u64,
-    /// Steps per pixel: v and u as 16.16 in one number, and the colours.
-    duv: u64, dc: [i32; 3],
+    /// Steps per pixel, in 16.16: u and v, and then all of u, v, red, green and blue.
+    duv: u64, step: simd<i32, 8>,
     flat: simd<u16, 16>, mset: simd<u16, 16>
     /// The colour steps of 16 pixels, in 8.8.
     ramp: [simd<u16, 16>; 3]
@@ -316,14 +316,15 @@ fn texels(mut m: M, w: Paint, n: u32, uv0: u64, tex: u32) {
     }
 }
 
-/// Paint `n` pixels from `di`, 16 at a time. The colours in `c0` are 16.16.
+/// Paint `n` pixels from `di`, 16 at a time. `at0` is u, v, red, green and blue at the first one, in 16.16.
 @overflow(wrap) @inline(never)
-fn row(mut m: M, w: Paint, di: u32, n: u32, uv0: u64, c0: [i32; 3]) {
+fn row(mut m: M, w: Paint, di: u32, n: u32, at0: simd<i32, 8>) {
+    let uv0 = pair(at0)
     if w.tex == 1 { texels(mut m, w, n, uv0, 1) }
     if w.tex == 2 { texels(mut m, w, n, uv0, 2) }
     if w.tex == 3 { texels(mut m, w, n, uv0, 3) }
     let k = all(31)
-    let (r, g, b) = (c0[0], c0[1], c0[2])
+    let v = at0
     let i: u32 = 0
     while i < n {
         let at = ((di + i) & 0x7_FFFF).to_u64()
@@ -336,9 +337,9 @@ fn row(mut m: M, w: Paint, di: u32, n: u32, uv0: u64, c0: [i32; 3]) {
         }
         let high = c & all(0x8000)
         if w.shade {
-            let x = all((r >> 8).to_u32() & 0xFFFF) + w.ramp[0]
-            let y = all((g >> 8).to_u32() & 0xFFFF) + w.ramp[1]
-            let z = all((b >> 8).to_u32() & 0xFFFF) + w.ramp[2]
+            let x = tint8(v, 2) + w.ramp[0]
+            let y = tint8(v, 3) + w.ramp[1]
+            let z = tint8(v, 4) + w.ramp[2]
             if w.tex != 0 {
                 x = top31(((c & k) * (x >> 8)) >> 7)
                 y = top31((((c >> 5) & k) * (y >> 8)) >> 7)
@@ -349,9 +350,7 @@ fn row(mut m: M, w: Paint, di: u32, n: u32, uv0: u64, c0: [i32; 3]) {
                 z = z >> 11
             }
             c = x | (y << 5) | (z << 10) | high
-            r += w.dc[0] << 4
-            g += w.dc[1] << 4
-            b += w.dc[2] << 4
+            v = v + (w.step << 4)
         }
         if w.semi {
             let mixed = blend(old, c, w.mode)
@@ -376,7 +375,7 @@ fn paint(m: M, op: u32, clut: u32, c: u32) -> Paint {
         page: (if tex == 1 { (m.tpage & 15) << 6 } else { 0 }) | ((m.tpage & 16) << 14), col: (m.tpage & 15) << 6, clut: ((clut & 0x3F) << 4) | (((clut >> 6) & 511) << 10)
         keep: ((255 & ~mu).to_u64() << 16) | ((255 & ~mv).to_u64() << 48)
         put: ((((m.twin >> 10) & 31) << 3 & mu).to_u64() << 16) | ((((m.twin >> 15) & 31) << 3 & mv).to_u64() << 48)
-        duv: 0, dc: [0; 3], flat: all(rgb15(c)), mset: all(m.mset), ramp: [all(0), all(0), all(0)]
+        duv: 0, step: all32(0), flat: all(rgb15(c)), mset: all(m.mset), ramp: [all(0), all(0), all(0)]
     }
 }
 
@@ -405,11 +404,20 @@ fn polygon(mut m: M, op: u32) {
     if n == 4 { triangle(mut m, mut w, 1, 2, 3) }
 }
 
-/// Red, green, blue, u or v of a corner.
-@overflow(wrap) @inline(always)
-fn part(m: M, p: u32, i: u32) -> i32 {
-    (if i < 3 { (m.vc[p & 3] >> (i * 8)) & 255 } else { (m.vt[p & 3] >> (i * 8 - 24)) & 255 }).to_i32()
+/// u, v, red, green and blue of a corner.
+@inline(always)
+fn corner(m: M, p: u32) -> simd<i32, 8> {
+    let (t, c) = (m.vt[p & 3].to_i32(), m.vc[p & 3].to_i32())
+    std.simd.i32x8.from_array([t, t >> 8, c, c >> 8, c >> 16, 0, 0, 0]) & all32(255)
 }
+
+/// u and v in one number.
+@inline(always)
+fn pair(v: simd<i32, 8>) -> u64 { std.simd.i32x8.lane(v, 0).to_u32().to_u64() | (std.simd.i32x8.lane(v, 1).to_u32().to_u64() << 32) }
+
+/// One of the values as 8.8, for all pixels.
+@inline(always)
+fn tint8(v: simd<i32, 8>, i: u64) -> simd<u16, 16> { all((std.simd.i32x8.lane(v, i) >> 8).to_u32() & 0xFFFF) }
 
 @overflow(wrap)
 fn triangle(mut m: M, mut w: Paint, p0: u32, q0: u32, s0: u32) {
@@ -426,44 +434,32 @@ fn triangle(mut m: M, mut w: Paint, p0: u32, q0: u32, s0: u32) {
     let ri = std.num.max(0, std.num.max(x1, x2))
     if area == 0 || y2 > 511 || ri - le > 1023 || x0 + ri <= m.cx0 || x0 + le >= m.cx1 { return }
     // How much each value changes per pixel right and per line down, in 16.16.
-    let per = 65536.0 / area.to_f64()
-    let v = [0i32; 5]
-    let gx = [0i32; 5]
-    let gy = [0i32; 5]
-    let from: u32 = if w.shade { 0 } else { 3 }
-    let to: u32 = if w.tex != 0 { 5 } else { 3 }
-    for i in from..to {
-        let a = part(m, p, i)
-        let b = part(m, q, i) - a
-        let c = part(m, s, i) - a
-        gx[i] = ((b * y2 - c * y1).to_f64() * per).to_i32()
-        gy[i] = ((c * x1 - b * x2).to_f64() * per).to_i32()
-        v[i] = (a << 16) + 0x8000
-    }
-    w.duv = gx[3].to_u32().to_u64() | (gx[4].to_u32().to_u64() << 32)
-    if w.shade { for i in 0..3u32 {
-        w.dc[i] = gx[i]
-        w.ramp[i] = count() * all((gx[i] >> 8).to_u32() & 0xFFFF)
-    } }
+    let per = std.simd.f32x8.splat(65536.0 / area.to_f32())
+    let a = corner(m, p)
+    let (b, c) = (corner(m, q) - a, corner(m, s) - a)
+    let gx = std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(b * all32(y2) - c * all32(y1)) * per)
+    let gy = std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(c * all32(x1) - b * all32(x2)) * per)
+    w.duv = pair(gx)
+    w.step = gx
+    if w.shade { for i in 0..3u32 { w.ramp[i] = count() * tint8(gx, i.to_u64() + 2) } }
     // Two halves, above and below the middle corner. Edges are 32.32, always walked from their upper end, so that
     // neighbours agree about the pixels between them.
     let long = slope(x2, y2)
     let y = std.num.max(m.cy0 - y0, 0)
+    let left = (a << 16) + all32(0x8000) + gy * all32(y)
     for half in 0..2u32 {
         let (ex, ey): (i32, i32) = if half == 0 { (0, 0) } else { (x1, y1) }
         let end = std.num.min(if half == 0 { y1 } else { y2 }, m.cy1 - y0)
         let short = if half == 0 { slope(x1, y1) } else { slope(x2 - x1, y2 - y1) }
         while y < end {
-            let a = edge(x0, long, y)
-            let b = edge(x0 + ex, short, y - ey)
-            let xa = std.num.max(std.num.min(a, b), m.cx0)
-            let xb = std.num.min(std.num.max(a, b), m.cx1)
+            let e = edge(x0, long, y)
+            let f = edge(x0 + ex, short, y - ey)
+            let xa = std.num.max(std.num.min(e, f), m.cx0)
+            let xb = std.num.min(std.num.max(e, f), m.cx1)
             if xa < xb {
-                let dx = xa - x0
-                let uv = (v[3] + dx * gx[3] + y * gy[3]).to_u32().to_u64() | ((v[4] + dx * gx[4] + y * gy[4]).to_u32().to_u64() << 32)
-                row(mut m, w, ((y0 + y).to_u32() << 10) + xa.to_u32(), (xb - xa).to_u32(), uv,
-                    [v[0] + dx * gx[0] + y * gy[0], v[1] + dx * gx[1] + y * gy[1], v[2] + dx * gx[2] + y * gy[2]])
+                row(mut m, w, ((y0 + y).to_u32() << 10) + xa.to_u32(), (xb - xa).to_u32(), left + gx * all32(xa - x0))
             }
+            left = left + gy
             y += 1
         }
     }
@@ -498,10 +494,10 @@ fn sprite(mut m: M, op: u32) {
     let xb = std.num.min(x + sw, m.cx1)
     if xa >= xb { return }
     let u = ((m.gb[2] & 255).to_i32() + (xa - x) * du) << 16
-    let rgb = [((c & 255) << 16).to_i32(), (((c >> 8) & 255) << 16).to_i32(), (((c >> 16) & 255) << 16).to_i32()]
+    let (r, g, b) = ((c << 16).to_i32() & 0xFF_0000, (c << 8).to_i32() & 0xFF_0000, c.to_i32() & 0xFF_0000)
     for j in std.num.max(y, m.cy0)..std.num.min(y + sh, m.cy1) {
         let v = ((m.gb[2] >> 8) & 255).to_i32() + (j - y) * dv
-        row(mut m, w, (j.to_u32() << 10) | xa.to_u32(), (xb - xa).to_u32(), u.to_u32().to_u64() | ((v << 16).to_u32().to_u64() << 32), rgb)
+        row(mut m, w, (j.to_u32() << 10) | xa.to_u32(), (xb - xa).to_u32(), std.simd.i32x8.from_array([u, v << 16, r, g, b, 0, 0, 0]))
     }
 }
 
@@ -549,7 +545,7 @@ fn segment(mut m: M, a: u32, b: u32, semi: bool) {
                 }
                 w.flat = all(rgb15(mix))
             }
-            row(mut m, w, (y.to_u32() << 10) | x.to_u32(), 1, 0, [0; 3])
+            row(mut m, w, (y.to_u32() << 10) | x.to_u32(), 1, all32(0))
         }
     }
 }
