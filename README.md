@@ -70,12 +70,13 @@ There is also support for game controllers, which hasn't been tried with a real 
 - **Hardware:** no analog pads (sticks act as the direction pad), multitaps, or second controller or card.
 - **Discs:** no swapping, and only raw images with 2352-byte sectors.
 
-Of the 38 console tests in [ps1-tests](https://github.com/JaCzekanski/ps1-tests) that can be scored, 8 pass. Most of
-the others measure exact hardware timing.
+Of the 38 tests in [ps1-tests](https://github.com/JaCzekanski/ps1-tests) that can be scored, 8 pass, which takes an
+exact match with a real console. The others fail on timing, on hardware behaviour that was left out, or on small
+differences in the picture.
 
 ## Tests
 
-    tests/run.py ./platelet-bench BIOS TESTS_DIR [filter]
+    python3 tests/run.py ./platelet-bench BIOS TESTS_DIR [filter]
 
 compares with the console recordings in ps1-tests (needs Python with NumPy and Pillow).
 `platelet-bench FRAMES PREFIX PRESSES [options] GAME` runs without a window at full speed; see `bench.blood`.

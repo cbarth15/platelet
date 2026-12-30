@@ -1,4 +1,4 @@
-"""usage: tests/run.py ./platelet-bench BIOS TESTS_DIR [filter]
+"""usage: python3 tests/run.py ./platelet-bench BIOS TESTS_DIR [filter]
 Compares the emulator with ps1-tests' console captures: printed lines (in order) and VRAM (15-bit pixels)."""
 import os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
