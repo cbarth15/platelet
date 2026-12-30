@@ -380,15 +380,16 @@ priv fn mask(b: simd<bool, 16>) -> simd<u16, 16> { std.simd.u16x16.select(b, spl
 priv fn Gpu.fetch_texels(mut gpu: Gpu, w: Paint, n: u32, uv0: u64, tex: u32) {
     let uv = uv0
     let (page, col, clut, keep, put, step) = (w.page, w.col, w.clut, w.keep, w.put, w.duv)
-    for i in 0..n {
+    for i in 0..std.num.min(n, 1024) {
         // Only the texel's u (from bit 16) and v (from bit 48) survive the mask, so each needs one shift.
         let t = (uv & keep) | put
         let u = (t >> 16).to_u32()
         let line = page + (t >> 38).to_u32()
         uv += step
-        gpu.texels[i & 1023] = if tex == 1 {
+        gpu.texels[i] = if tex == 1 {
             let x = gpu.vram[(line + (u >> 2)) & 0x7_FFFF].to_u32()
-            gpu.vram[(clut + ((x >> ((u & 3) * 4)) & 15)) & 0x7_FFFF]
+            // A palette starts at a multiple of 16.
+            gpu.vram[(clut & 0x7_FFF0) | ((x >> ((u & 3) * 4)) & 15)]
         } else if tex == 2 {
             let x = gpu.vram[(line + ((col + (u >> 1)) & 1023)) & 0x7_FFFF].to_u32()
             gpu.vram[(clut + ((x >> ((u & 1) * 8)) & 255)) & 0x7_FFFF]
