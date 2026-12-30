@@ -26,8 +26,12 @@ pub struct Cpu {
     pub hidden_ram: [u32; 1024]
     /// Short backward branches known to do real work, by address.
     pub busy_loops: [u32; 64]
-    /// Where the interpreter's last branch goes.
+    /// The interpreter: whether a branch is waiting for its delay slot, where it goes, how many instructions are left
+    /// after that, and the time when they are done.
+    pub branch_waits: bool
     pub branch_target: u32
+    pub steps_left: i32
+    pub steps_end: u64
 }
 
 /// Where the instruction at an address is, in bytes from the start of `Cpu.ram`.
@@ -228,27 +232,21 @@ pub fn Machine.skip_idle(mut m: Machine, pc: u32, top: u32, clock: u64) -> u64 {
     if turns == left { clock + (turns * cost).to_u64() } else { m.next_event }
 }
 
-/// How far the interpreter goes.
+/// How many instructions the interpreter does until it goes where a branch leads, or stops. The rest of its state is
+/// only for branches and slow accesses, so it stays in memory, out of the way of the main loop.
 @derive(Copy)
-priv struct Run {
-    /// Instructions until it goes where a branch leads, or stops.
-    n: i32
-    /// Whether a branch is waiting for its delay slot, and the instructions left after that.
-    jump: bool, rest: i32,
-    /// The time when no instructions are left.
-    end: u64
-}
+priv struct Run { n: i32 }
 
 @overflow(wrap)
 @inline(always)
-priv fn Run.now(t: Run) -> u64 { t.end - ((t.n + t.rest) * 2).to_u64() }
+priv fn Run.now(t: Run, m: Machine) -> u64 { m.cpu.steps_end - ((t.n + m.cpu.steps_left) * 2).to_u64() }
 
-/// Something may have changed the time or the next event, so stop after this instruction.
+/// Stop after this instruction, because the time or the next event has changed.
 @inline(always)
-priv fn Run.stop(mut t: Run, m: Machine) {
+priv fn Run.stop(mut t: Run, mut m: Machine) {
     t.n = 0
-    t.rest = 0
-    t.end = m.clock
+    m.cpu.steps_left = 0
+    m.cpu.steps_end = m.clock
 }
 
 /// Go to an address after the next instruction.
@@ -256,12 +254,12 @@ priv fn Run.stop(mut t: Run, m: Machine) {
 @inline(always)
 priv fn Run.branch(mut t: Run, mut m: Machine, pc: u32, to: u32) {
     if pc - to < 128 && m.cpu.busy_loops[(pc >> 2) & 63] != pc {
-        m.clock = m.skip_idle(pc, to, t.now())
-        t.stop(m)
+        m.clock = m.skip_idle(pc, to, t.now(m))
+        t.stop(mut m)
     }
-    t.jump = true
+    m.cpu.branch_waits = true
     m.cpu.branch_target = to
-    t.rest = t.n - 1
+    m.cpu.steps_left = t.n - 1
     t.n = 1
 }
 
@@ -270,9 +268,9 @@ priv fn Run.branch(mut t: Run, mut m: Machine, pc: u32, to: u32) {
 @inline(always)
 priv fn Run.load(mut t: Run, mut m: Machine, a: u32, n: u32) -> u32 {
     if (a & 0x1F80_0000) == 0 { return if n == 4 { m.read_ram(a) } else { m.read_ram(a) >> ((a & 3) * 8) } }
-    m.clock = t.now()
+    m.clock = t.now(m)
     let v = m.read_bus(a & 0x1FFF_FFFF, n)
-    t.stop(m)
+    if m.clock != t.now(m) || m.next_event + 1 < m.cpu.steps_end { t.stop(mut m) }
     v
 }
 
@@ -283,9 +281,9 @@ priv fn Run.store(mut t: Run, mut m: Machine, a: u32, v: u32, n: u32) {
         m.write_ram(a, merge(m.read_ram(a), a, v, n))
         return
     }
-    m.clock = t.now()
+    m.clock = t.now(m)
     m.write_bus(a & 0x1FFF_FFFF, v, n)
-    t.stop(m)
+    t.stop(mut m)
 }
 
 // The registers that an instruction names.
@@ -313,12 +311,17 @@ pub fn Machine.interpret(mut m: Machine, most: i32) {
     // Where the next instruction is in `ram`, and what to add to get its address.
     let i = code_offset(m.cpu.pc)
     let base = m.cpu.pc - i
-    let t = Run { n: most, jump: false, rest: 0, end: m.clock + (most * 2).to_u64() }
+    let t = Run { n: most }
+    m.cpu.branch_waits = false
+    m.cpu.steps_left = 0
+    m.cpu.steps_end = m.clock + (most * 2).to_u64()
     while true {
         while t.n > 0 {
             let op = m.cpu.ram[(i >> 2) & 0xF_FFFF]
             i += 4
             t.n -= 1
+            // One instruction in six or so does nothing.
+            if op == 0 { continue }
             let a = rs(m, op)
             let imm = op.to_i16().to_u32()
             let o = op >> 26
@@ -393,25 +396,25 @@ pub fn Machine.interpret(mut m: Machine, most: i32) {
                 122 => t.store(mut m, a + imm, m.cpu.gte.read_data((op >> 16) & 31), 4)
                 _ => {
                     let pc = base + i
-                    m.clock = t.now()
-                    m.cpu.pc = if t.jump { m.cpu.branch_target } else { pc }
-                    interpret_rare(mut m, op, pc - 4, t.jump)
-                    t.jump = true
+                    m.clock = t.now(m)
+                    m.cpu.pc = if m.cpu.branch_waits { m.cpu.branch_target } else { pc }
+                    interpret_rare(mut m, op, pc - 4, m.cpu.branch_waits)
+                    m.cpu.branch_waits = true
                     m.cpu.branch_target = m.cpu.pc
-                    t.stop(m)
+                    t.stop(mut m)
                 }
             }
             m.cpu.r[0] = 0
         }
-        if !t.jump { break }
+        if !m.cpu.branch_waits { break }
         i = code_offset(m.cpu.branch_target)
         base = m.cpu.branch_target - i
-        t.jump = false
-        t.n = t.rest
-        t.rest = 0
+        m.cpu.branch_waits = false
+        t.n = m.cpu.steps_left
+        m.cpu.steps_left = 0
     }
     m.cpu.pc = base + i
-    m.clock = t.now()
+    m.clock = t.now(m)
 }
 
 @inline(never)
