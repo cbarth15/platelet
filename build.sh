@@ -5,7 +5,7 @@
 set -e
 cd "$(dirname "$0")"
 mkdir -p out
-blood build platelet --release --opt "${OPT:-3}" --emit staticlib -o out/libplatelet.a
+blood build platelet --release --opt "${OPT:-s}" --emit staticlib -o out/libplatelet.a
 sdl=$(for d in /usr/lib /usr/lib64 /usr/lib/*-linux-gnu; do ls "$d"/libSDL2-2.0.so.0 2>/dev/null; done | head -n 1)
 link() {
     clang -fuse-ld=lld -o "$1" "-Wl,--defsym=main=$2" out/libplatelet.a "$sdl" $3 \

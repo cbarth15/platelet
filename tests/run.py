@@ -1,4 +1,4 @@
-"""usage: tests/run.py EMULATOR BIOS TESTS_DIR [filter]
+"""usage: tests/run.py ./platelet-bench BIOS TESTS_DIR [filter]
 Compares the emulator with ps1-tests' console captures: printed lines (in order) and VRAM (15-bit pixels)."""
 import os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +12,7 @@ def run(exe):
     d = exe.parent; log = d/"psx.log"; pic = d/"vram.png"; bits = re.search(r"\d+bit", exe.stem)
     if not pic.exists() and bits: pic = d/f"vram-{bits[0]}.png"
     with tempfile.TemporaryDirectory() as t:
-        p = subprocess.run([emu, "--bios", bios, str(exe), "--card", t+"/c", "--tty", "--headless", FRAMES, "--vram", t+"/v"], capture_output=True)
+        p = subprocess.run([emu, FRAMES, t+"/o", "-", "--bios", bios, "--card", t+"/c", "--tty", *os.environ.get("ARGS", "").split(), str(exe)], capture_output=True)
         out = lines(p.stdout.decode("latin1"))
         if os.environ.get("KEEP"): Path(os.environ["KEEP"], exe.stem+".log").write_text("\n".join(out))
         if p.returncode: return f"CRASH  {exe.relative_to(root)} {p.returncode} {p.stderr[-200:]}"
@@ -23,7 +23,7 @@ def run(exe):
                 if l in out[at:]: at = out.index(l, at)+1; n += 1
             ok &= n == len(want); det += f"TTY {n}/{len(want)} "
         if pic.exists():
-            v = np.fromfile(t+"/v", "<u2").reshape(512, 1024) & 0x7FFF
+            v = np.fromfile(t+"/o.vram", "<u2").reshape(512, 1024) & 0x7FFF
             r = np.asarray(Image.open(pic).convert("RGB")).astype(np.uint16) >> 3
             r = r[..., 0] | r[..., 1] << 5 | r[..., 2] << 10
             same = v[:r.shape[0], :r.shape[1]] == r

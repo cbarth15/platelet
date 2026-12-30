@@ -103,16 +103,31 @@ fn mdec_block(m: M, at: u32, qt: u32, mut out: [i32; 64]) -> u32 {
     p
 }
 
-@overflow(wrap)
+/// One pass of the cosine transform, a row of eight at a time. It also swaps rows and columns.
+@overflow(wrap) @inline(never)
 fn idct(a: [i32; 64], mut b: [i32; 64], t: [i32; 64]) {
     for y in 0..8u32 {
-        let r: [i32; 8] = [0; 8]
+        let r = all32(0xFFF)
         for z in 0..8u32 {
             let c = a[y + z * 8]
-            if c != 0 { for x in 0..8u32 { r[x] += c * t[x + z * 8] } }
+            if c != 0 { r = r + all32(c) * std.simd.i32x8.load_slice(t, (z * 8).to_u64()) }
         }
-        for x in 0..8u32 { b[x + y * 8] = (r[x] + 0xFFF) >> 13 }
+        std.simd.i32x8.store_slice(r >> 13, mut b, (y * 8).to_u64())
     }
+}
+
+@inline(always)
+fn all32(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+
+/// Add a colour difference to the brightness; the result is a byte.
+@overflow(wrap) @inline(always)
+fn tone(l: simd<i32, 8>, d: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.clamp(l + (d >> 10), -128, 127) & all32(255) }
+
+/// Four colour values, each for two pixels.
+@inline(always)
+fn twice(c: [i32; 64], i: u32) -> simd<i32, 8> {
+    let (p, q, r, s) = (c[i & 63], c[(i + 1) & 63], c[(i + 2) & 63], c[(i + 3) & 63])
+    std.simd.i32x8.from_array([p, p, q, q, r, r, s, s])
 }
 
 @overflow(wrap)
@@ -130,7 +145,8 @@ fn mdec_decode(mut m: M) {
     let cr: [i32; 64] = [0; 64]
     let cb: [i32; 64] = [0; 64]
     let ys: [i32; 64] = [0; 64]
-    let luma: [i32; 256] = [0; 256]
+    // One macroblock of finished pixels.
+    let px: [i32; 256] = [0; 256]
     while true {
         while p < len && m.min[p & 0x1_FFFF] == 0xFE00 { p += 1 }
         if p >= len { break }
@@ -152,33 +168,24 @@ fn mdec_decode(mut m: M) {
             p = mdec_block(m, p, 64, mut cb)
             for n in 0..4u32 {
                 p = mdec_block(m, p, 0, mut ys)
-                for i in 0..64u32 { luma[((n >> 1) * 128 + (n & 1) * 8 + (i >> 3) * 16 + (i & 7)) & 255] = ys[i] }
-            }
-            for y in 0..16u32 {
-                let u: [i32; 16] = [0; 16]
-                let v: [i32; 16] = [0; 16]
-                for x in 0..16u32 {
-                    u[x] = cb[(y >> 1) * 8 + (x >> 1)]
-                    v[x] = cr[(y >> 1) * 8 + (x >> 1)]
+                for y in 0..8u32 {
+                    let at = ((n >> 1) * 8 + y) / 2 * 8 + (n & 1) * 4
+                    let (u, v) = (twice(cb, at), twice(cr, at))
+                    let l = std.simd.i32x8.load_slice(ys, (y * 8).to_u64())
+                    let q = tone(l, v * all32(1435)) | (tone(l, all32(0) - u * all32(352) - v * all32(731)) << 8) | (tone(l, u * all32(1815)) << 16)
+                    q = q ^ all32(flip.to_i32())
+                    if !deep { q = ((q >> 3) & all32(0x1F)) | ((q >> 6) & all32(0x3E0)) | ((q >> 9) & all32(0x7C00)) | all32(top.to_i32()) }
+                    std.simd.i32x8.store_slice(q, mut px, (((n >> 1) * 8 + y) * 16 + (n & 1) * 8).to_u64())
                 }
-                let c: [u32; 16] = [0; 16]
-                for x in 0..16u32 {
-                    let l = luma[y * 16 + x]
-                    let r = std.num.clamp(l + ((v[x] * 1435) >> 10), -128, 127).to_u32() & 255
-                    let g = std.num.clamp(l - ((u[x] * 352 + v[x] * 731) >> 10), -128, 127).to_u32() & 255
-                    let b = std.num.clamp(l + ((u[x] * 1815) >> 10), -128, 127).to_u32() & 255
-                    let q = (r | (g << 8) | (b << 16)) ^ flip
-                    c[x] = if deep { q } else { ((q >> 3) & 0x1F) | ((q >> 6) & 0x3E0) | ((q >> 9) & 0x7C00) | top }
-                }
-                if deep {
-                    for x in 0..4u32 {
-                        let (a, b, d, e) = (c[x * 4], c[x * 4 + 1], c[x * 4 + 2], c[x * 4 + 3])
-                        word_out(mut m, a | (b << 24))
-                        word_out(mut m, (b >> 8) | (d << 16))
-                        word_out(mut m, (d >> 16) | (e << 8))
-                    }
-                } else { for x in 0..8u32 { word_out(mut m, c[x * 2] | (c[x * 2 + 1] << 16)) } }
             }
+            if deep {
+                for i in 0..64u32 {
+                    let (a, b, c, d) = (px[i * 4].to_u32(), px[i * 4 + 1].to_u32(), px[i * 4 + 2].to_u32(), px[i * 4 + 3].to_u32())
+                    word_out(mut m, a | (b << 24))
+                    word_out(mut m, (b >> 8) | (c << 16))
+                    word_out(mut m, (c >> 16) | (d << 8))
+                }
+            } else { for i in 0..128u32 { word_out(mut m, px[i * 2].to_u32() | (px[i * 2 + 1].to_u32() << 16)) } }
         }
     }
 }

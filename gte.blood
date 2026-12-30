@@ -56,7 +56,11 @@ fn mac0(mut m: M, v: i64) {
 fn project(mut m: M, n: u32, sf: i64, lm: i64, last: bool) {
     let (x, y, z) = vec(m, n)
     let deep = (m.c.gc[7].to_i32().to_i64() << 12) + gh(m, 0, 6) * x + gh(m, 0, 7) * y + gh(m, 0, 8) * z
+    let before = m.c.gc[31]
     mul(mut m, 0, x, y, z, 5, sf, lm)
+    // Here the third flag goes by the depth itself, whatever the shift.
+    m.c.gc[31] = (m.c.gc[31] & ~0x40_0000) | (before & 0x40_0000)
+    let _ = sat(mut m, deep >> 12, -0x8000, 0x7FFF, 0x40_0000)
     let sz = sat(mut m, deep >> 12, 0, 0xFFFF, 0x4_0000)
     m.c.gd[16] = m.c.gd[17]
     m.c.gd[17] = m.c.gd[18]
@@ -65,10 +69,17 @@ fn project(mut m: M, n: u32, sf: i64, lm: i64, last: bool) {
     let h = (m.c.gc[26] & 0xFFFF).to_i64()
     let q: i64 = 0x1_FFFF
     if h < sz * 2 {
-        q = std.num.min(((h << 17) / sz + 1) >> 1, 0x1_FFFF)
+        // The console's own approximation of h / sz.
+        let k = sz.to_u32().leading_zeros() - 16
+        let d = sz.to_u32() << k
+        let u = std.num.max((0x4_0000 / ((d + 0x40) >> 7) + 1) / 2, 0x101)
+        let e = (0x200_0080 - d * u) >> 8
+        q = std.num.min(((h << k.to_i64()) * ((0x80 + e * u) >> 8).to_i64() + 0x8000) >> 16, 0x1_FFFF)
     } else { m.c.gc[31] |= 0x2_0000 }
     let sx = q * gir(m, 1) + m.c.gc[24].to_i32().to_i64()
     let sy = q * gir(m, 2) + m.c.gc[25].to_i32().to_i64()
+    mac0(mut m, sx)
+    mac0(mut m, sy)
     let px = sat(mut m, sx >> 16, -1024, 1023, 0x4000)
     let py = sat(mut m, sy >> 16, -1024, 1023, 0x2000)
     m.c.gd[12] = m.c.gd[13]
