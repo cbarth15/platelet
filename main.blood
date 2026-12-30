@@ -229,7 +229,7 @@ fn headless(mut m: M, d: Vec<std.ReadMap>, limit: u64, shot: str, vram: str, wav
     if !shot.is_empty() { std.sys.Fs.write(shot, std.bytes.Bytes.into_vec(move picture(m)))? }
     if !vram.is_empty() {
         let b = std.bytes.Bytes.new()
-        for p in m.vram { b.push_u16_le(p) }
+        for p in m.vram[0..524288] { b.push_u16_le(p) }
         std.sys.Fs.write(vram, std.bytes.Bytes.into_vec(move b))?
     }
     if !wav.is_empty() {

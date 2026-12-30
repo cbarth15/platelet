@@ -27,7 +27,10 @@ pub struct Core {
 pub struct M {
     pub c: Core = Core { r: [0; 32], hi: 0, lo: 0, pc: 0xBFC0_0000, left: 0, at: 0, block: 0, gd: [0; 32], gc: [0; 32], scr: [0; 256], ram: [0; 524288] }
     pub bios: [u32; 131072] = [0; 131072]
-    pub vram: [u16; 524288] = [0; 524288]
+    /// Video memory, and room for a vector that starts at its last pixel.
+    pub vram: [u16; 524304] = [0; 524304]
+    /// Texels of the current row.
+    pub tx: [u16; 1040] = [0; 1040]
     pub sram: [u8; 524288] = [0; 524288]
     pub card: [u8; 131072] = [0; 131072]
     // CPU
