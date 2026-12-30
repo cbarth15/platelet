@@ -48,10 +48,10 @@ pub fn Dma.start(mut m: Machine, channel: u32) {
                 m.mdec.dma_waiting = true
                 return
             }
-            for k in 0..n {
-                m.write_ram(a, m.mdec.output[(m.mdec.output_at + k) & 0x3_FFFF])
-                a += step
-            }
+            let to = (a >> 2) & 0x7_FFFF
+            let from = m.mdec.output_at & 0x3_FFFF
+            let _ = std.slice.copy_from(mut m.cpu.ram[to..std.num.min(to + n, BIOS_AT)], m.mdec.output[from..std.num.min(from + n, 0x4_0000)])
+            a += step * n
             m.mdec.output_at += n
         }
         2 => {

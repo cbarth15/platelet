@@ -263,13 +263,22 @@ priv fn Gpu.upload_word(mut gpu: Gpu, w: u32) {
 @overflow(wrap)
 pub fn Gpu.upload_row(mut gpu: Gpu, ram: [u32; 1048576], a: u32, n: u32) -> u32 {
     if gpu.input != 1 || gpu.mask_check || gpu.upload.x + gpu.upload.width > 1024 { return 0 }
-    let w = std.num.min((gpu.upload.width - gpu.upload.column) / 2, n)
+    let from = (a >> 2) & 0x7_FFFF
+    let w = std.num.min((gpu.upload.width - gpu.upload.column) / 2, std.num.min(n, BIOS_AT - from))
     let at = (((gpu.upload.y + gpu.upload.row) & 511) << 10) + gpu.upload.x + gpu.upload.column
-    let set = gpu.mask_set * 0x1_0001
-    for i in 0..w {
-        let v = ram[((a >> 2) + i) & 0x7_FFFF] | set
-        gpu.vram[(at + i * 2) & 0x7_FFFF] = v.to_u16()
-        gpu.vram[(at + i * 2 + 1) & 0x7_FFFF] = (v >> 16).to_u16()
+    let i: u32 = 0
+    // 16 pixels at a time, then the rest.
+    while i + 8 <= w {
+        let b: [u8; 32] = [0; 32]
+        std.simd.u32x8.store(std.simd.u32x8.load_slice(ram, (from + i).to_u64()), mut b, 0)
+        std.simd.u16x16.store_slice(std.simd.u16x16.load(b, 0) | splat16(gpu.mask_set), mut gpu.vram, (at + i * 2).to_u64())
+        i += 8
+    }
+    while i < w {
+        let v = ram[(from + i) & 0x7_FFFF]
+        gpu.vram[(at + i * 2) & 0x7_FFFF] = (v | gpu.mask_set).to_u16()
+        gpu.vram[(at + i * 2 + 1) & 0x7_FFFF] = ((v >> 16) | gpu.mask_set).to_u16()
+        i += 1
     }
     gpu.upload.column += w * 2
     if gpu.upload.column == gpu.upload.width {
