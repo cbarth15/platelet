@@ -1,0 +1,118 @@
+/// Direct memory access: whole transfers between RAM and the devices, at once.
+namespace platelet
+
+/// Four registers for each of the seven channels, then control and interrupts.
+@repr(C)
+pub struct Dma { pub registers: [u32; 32] }
+
+@overflow(wrap)
+pub fn Dma.write(mut m: Machine, reg: u32, w: u32) {
+    // Channel 6 only has three control bits, one of which has to start it, and always counts down.
+    let v = if reg == 26 { (w & 0x5100_0000) | 2 } else { w }
+    if reg == 29 {
+        m.dma.registers[29] = (m.dma.registers[29] & 0x7F00_0000 & ~v) | (v & 0xFF_803F)
+        return
+    }
+    m.dma.registers[reg & 31] = v
+    if (reg & 3) == 2 && reg < 28 && (v & 0x100_0000) != 0 && (reg != 26 || (v & 0x1000_0000) != 0) { Dma.start(mut m, reg >> 2) }
+}
+
+@overflow(wrap)
+pub fn Dma.finish(mut m: Machine, channel: u32) {
+    m.dma.registers[(channel * 4 + 2) & 31] &= ~0x1100_0000
+    let icr = m.dma.registers[29]
+    if (icr & (0x1_0000 << channel)) != 0 {
+        m.dma.registers[29] |= 0x100_0000 << channel
+        if (icr & 0x80_0000) != 0 { m.raise(8) }
+    }
+}
+
+/// Moves everything at once; only the "finished" interrupt takes time.
+@overflow(wrap)
+pub fn Dma.start(mut m: Machine, channel: u32) {
+    let base = m.dma.registers[(channel * 4) & 31]
+    let bcr = m.dma.registers[(channel * 4 + 1) & 31]
+    let ctl = m.dma.registers[(channel * 4 + 2) & 31]
+    let sync = (ctl >> 9) & 3
+    let step: u32 = if (ctl & 2) != 0 { 0xFFFF_FFFC } else { 4 }
+    let bs = bcr & 0xFFFF
+    let n: u32 = if sync == 1 { bs * (bcr >> 16) } else if bs == 0 { 0x1_0000 } else { bs }
+    let a = base
+    match channel {
+        0 => { for _ in 0..n {
+            Mdec.write(mut m, m.read_ram(a))
+            a += step
+        } }
+        1 => {
+            if m.mdec.output_at + n > m.mdec.output_len {
+                m.mdec.dma_waiting = true
+                return
+            }
+            for k in 0..n {
+                m.write_ram(a, m.mdec.output[(m.mdec.output_at + k) & 0x3_FFFF])
+                a += step
+            }
+            m.mdec.output_at += n
+        }
+        2 => {
+            if sync == 2 {
+                n = 0
+                for _ in 0..0x2_0000u32 {
+                    let h = m.read_ram(a)
+                    let c = h >> 24
+                    for k in 1..=c { m.gpu.gp0(m.read_ram(a + k * 4)) }
+                    n += c + 1
+                    a = h & 0xFF_FFFF
+                    if (h & 0x80_0000) != 0 { break }
+                }
+            } else if (ctl & 1) != 0 {
+                let k = n
+                while k != 0 {
+                    // Whole rows of a picture go at once.
+                    let w = if step == 4 { m.gpu.upload_row(m.cpu.ram, a, k) } else { 0 }
+                    if w == 0 {
+                        m.gpu.gp0(m.read_ram(a))
+                        w = 1
+                    }
+                    a += step * w
+                    k -= w
+                }
+            } else {
+                for _ in 0..n {
+                    let v = m.gpu.read()
+                    m.write_ram(a, v)
+                    a += step
+                }
+            }
+        }
+        3 => {
+            for _ in 0..n {
+                let v = CdDrive.read_word(mut m)
+                m.write_ram(a, v)
+                a += step
+            }
+            if m.jit.pages[(base >> 12) & 511] || m.jit.pages[(a >> 12) & 511] { Recompiler.recheck(mut m) }
+        }
+        4 => { for _ in 0..n {
+            let t = m.spu.transfer_address & 0x7_FFFC
+            if (ctl & 1) != 0 {
+                let v = m.read_ram(a)
+                for k in 0..4u32 { m.spu.ram[t | k] = (v >> (k * 8)).to_u8() }
+            } else { m.write_ram(a, m.spu.ram[t].to_u32() | (m.spu.ram[t | 1].to_u32() << 8) | (m.spu.ram[t | 2].to_u32() << 16) | (m.spu.ram[t | 3].to_u32() << 24)) }
+            m.spu.transfer_address = (m.spu.transfer_address + 4) & 0x7_FFFF
+            a += step
+        } }
+        6 => {
+            for k in 0..n {
+                m.write_ram(a, if k == n - 1 { 0xFF_FFFF } else { (a - 4) & 0x1F_FFFF })
+                a -= 4
+            }
+        }
+        _ => {}
+    }
+    if sync != 0 { m.dma.registers[(channel * 4) & 31] = a & 0xFF_FFFF }
+    if channel == 6 || channel == 3 {
+        m.clock += n.to_u64()
+        Dma.finish(mut m, channel)
+    } else { m.schedule(EVENT_DMA + channel, n.to_u64() * (if channel == 1 { 8 } else { 1 }) + 40) }
+}

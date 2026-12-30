@@ -344,7 +344,6 @@ priv fn branch_target(mut m: Machine, mut clock: u64, pc: u32, next: u32, imm: u
     to
 }
 
-@overflow(wrap)
 @inline(never)
 priv fn divide(mut m: Machine, a: u32, b: u32, unsigned: u32) {
     if b == 0 {

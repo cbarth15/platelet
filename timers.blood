@@ -1,0 +1,83 @@
+/// The three timers. They count on their own; `Timer.sync` works out how far they have come.
+namespace platelet
+
+/// One of the three timers.
+@repr(C)
+@derive(Copy)
+pub struct Timer {
+    pub count: u32
+    pub mode: u32
+    pub target: u32
+    /// `count` is right for this time.
+    pub synced_at: u64
+    /// A one-shot timer has had its interrupt.
+    pub fired: bool
+}
+
+/// Cycles for each 11 ticks, or 0 for a timer that counts scanlines or stands still.
+@overflow(wrap)
+pub fn Timer.rate(m: Machine, i: u32) -> u64 {
+    let mode = m.timers[i].mode
+    if i == 0 && (mode & 0x100) != 0 { return 7 * m.gpu.dot_divider() }
+    if i == 1 && (mode & 0x100) != 0 { return 0 }
+    if i == 2 {
+        if (mode & 7) == 1 || (mode & 7) == 7 { return 0 }
+        if (mode & 0x200) != 0 { return 88 }
+    }
+    11
+}
+
+@overflow(wrap)
+pub fn Timer.sync(mut m: Machine, i: u32) {
+    let rate = Timer.rate(m, i)
+    if rate == 0 {
+        m.timers[i].synced_at = m.clock
+        return
+    }
+    let n = (m.clock - m.timers[i].synced_at) * 11 / rate
+    m.timers[i].synced_at += n * rate / 11
+    Timer.advance(mut m, i, n.to_u32())
+}
+
+@overflow(wrap)
+pub fn Timer.advance(mut m: Machine, i: u32, n: u32) {
+    if n == 0 { return }
+    let mode = m.timers[i].mode
+    let target = if m.timers[i].target == 0 { 0x1_0000 } else { m.timers[i].target }
+    let old = m.timers[i].count
+    let now = old + n
+    let hit: u32 = 0
+    if old < target && now >= target {
+        hit = 0x10
+        m.timers[i].mode |= 0x800
+        if (mode & 8) != 0 { now %= target }
+    }
+    if now > 0xFFFF {
+        hit |= 0x20
+        m.timers[i].mode |= 0x1000
+        now &= 0xFFFF
+    }
+    m.timers[i].count = now
+    if (mode & hit) != 0 && !m.timers[i].fired {
+        if (mode & 0x40) == 0 { m.timers[i].fired = true }
+        m.raise(0x10 << i)
+    }
+}
+
+/// When does the next timer interrupt come? That only changes with a timer event or a write to a timer.
+@overflow(wrap)
+pub fn Timer.plan(mut m: Machine) {
+    let best = NEVER
+    for i in 0..3u32 {
+        let mode = m.timers[i].mode
+        let rate = Timer.rate(m, i)
+        if (mode & 0x30) != 0 && rate != 0 && !m.timers[i].fired {
+            let c = m.timers[i].count
+            let goal: u32 = if (mode & 0x10) != 0 && c < m.timers[i].target { m.timers[i].target } else { 0x1_0000 }
+            let t = m.timers[i].synced_at + (goal - c).to_u64() * rate / 11 + 1
+            if t < best { best = t }
+        }
+    }
+    if best != NEVER && best < m.clock + 32 { best = m.clock + 32 }
+    m.events[EVENT_TIMER] = best
+}
