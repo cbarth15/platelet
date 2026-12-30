@@ -20,13 +20,14 @@ thousands of frames per second on one CPU core.
 
 | Speed test | Frames per second | A real PlayStation |
 | --- | --- | --- |
-| 3D homebrew | 1876 | 60 |
-| Retail game, menu | 10830 | 60 |
-| Retail game, full-screen film | 4860 | 60 |
+| 3D homebrew | about 1,850 | 60 |
+| Retail game, menu | about 10,600 | 60 |
+| Retail game, full-screen film | about 4,700 | 60 |
 
-Measured without a window on one core of a Xeon E5-2697 v4 from 2016. Normal play runs at the usual speed; hold Tab
-to fast forward. The 3D homebrew gets fewer frames per second than in an earlier version, but each has more in it: in
-the same emulated time it now finishes 249 pictures instead of 170, 20% more of them per real second.
+Measured without a window on one core of a Xeon E5-2697 v4 from 2016; the numbers move by a few percent with its
+clock and load. Normal play runs at the usual speed; hold Tab to fast forward. The 3D homebrew gets fewer frames per
+second than in an earlier version, but each has more in it: in the same emulated time it now finishes 249 pictures
+instead of 170, 20% more of them per real second.
 
 ## Build and run
 
