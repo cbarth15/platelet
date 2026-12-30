@@ -78,7 +78,10 @@ pub fn Spu.write(mut m: Machine, p: u32, v: u32) {
         } } }
         0x18C | 0x18E => { for k in 0..16u32 {
             let i = k + (p & 2) * 8
-            if ((v >> k) & 1) != 0 && i < 24 && m.spu.voices[i].phase != 0 { m.spu.voices[i].phase = 4 }
+            if ((v >> k) & 1) != 0 && i < 24 && m.spu.voices[i].phase != 0 {
+                m.spu.voices[i].phase = 4
+                m.spu.voices[i].wait = 0
+            }
         } }
         0x1A6 => { m.spu.transfer_address = v << 3 }
         0x1A8 => {
