@@ -291,38 +291,48 @@ struct Paint {
 @inline(always)
 fn count() -> simd<u16, 16> { std.simd.u16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) }
 
+/// All ones in the lanes where `b` holds. (Passing on the truth values themselves makes slower code.)
+@inline(always)
+fn mask(b: simd<bool, 16>) -> simd<u16, 16> { std.simd.u16x16.select(b, all(0xFFFF), all(0)) }
+
+/// Look up a row of texels; one copy of this for each depth.
+@overflow(wrap) @inline(always)
+fn texels(mut m: M, w: Paint, n: u32, uv0: u64, tex: u32) {
+    let uv = uv0
+    let (page, col, clut, keep, put, step) = (w.page, w.col, w.clut, w.keep, w.put, w.duv)
+    for i in 0..n {
+        // Only the texel's u (from bit 16) and v (from bit 48) survive the mask, so each needs one shift.
+        let t = (uv & keep) | put
+        let u = (t >> 16).to_u32()
+        let line = page + (t >> 38).to_u32()
+        uv += step
+        m.tx[i & 1023] = if tex == 1 {
+            let x = m.vram[(line + (u >> 2)) & 0x7_FFFF].to_u32()
+            m.vram[(clut + ((x >> ((u & 3) * 4)) & 15)) & 0x7_FFFF]
+        } else if tex == 2 {
+            let x = m.vram[(line + ((col + (u >> 1)) & 1023)) & 0x7_FFFF].to_u32()
+            m.vram[(clut + ((x >> ((u & 1) * 8)) & 255)) & 0x7_FFFF]
+        } else { m.vram[(line + ((col + u) & 1023)) & 0x7_FFFF] }
+    }
+}
+
 /// Paint `n` pixels from `di`, 16 at a time. The colours in `c0` are 16.16.
 @overflow(wrap) @inline(never)
 fn row(mut m: M, w: Paint, di: u32, n: u32, uv0: u64, c0: [i32; 3]) {
-    let uv = uv0
-    if w.tex != 0 {
-        let (page, col, clut) = (w.page, w.col, w.clut)
-        for i in 0..n {
-            // Only the texel's u (from bit 16) and v (from bit 48) survive the mask, so each needs one shift.
-            let t = (uv & w.keep) | w.put
-            let u = (t >> 16).to_u32()
-            let line = page + (t >> 38).to_u32()
-            uv += w.duv
-            m.tx[i & 1023] = if w.tex == 1 {
-                let x = m.vram[(line + (u >> 2)) & 0x7_FFFF].to_u32()
-                m.vram[(clut + ((x >> ((u & 3) * 4)) & 15)) & 0x7_FFFF]
-            } else if w.tex == 2 {
-                let x = m.vram[(line + ((col + (u >> 1)) & 1023)) & 0x7_FFFF].to_u32()
-                m.vram[(clut + ((x >> ((u & 1) * 8)) & 255)) & 0x7_FFFF]
-            } else { m.vram[(line + ((col + u) & 1023)) & 0x7_FFFF] }
-        }
-    }
+    if w.tex == 1 { texels(mut m, w, n, uv0, 1) }
+    if w.tex == 2 { texels(mut m, w, n, uv0, 2) }
+    if w.tex == 3 { texels(mut m, w, n, uv0, 3) }
     let k = all(31)
     let (r, g, b) = (c0[0], c0[1], c0[2])
     let i: u32 = 0
     while i < n {
         let at = ((di + i) & 0x7_FFFF).to_u64()
         let old = std.simd.u16x16.load_slice(m.vram, at)
-        let show = count() < all(std.num.min(n - i, 16))
+        let show = mask(count() < all(std.num.min(n - i, 16)))
         let c = w.flat
         if w.tex != 0 {
             c = std.simd.u16x16.load_slice(m.tx, (i & 1023).to_u64())
-            show = show & (c != all(0))
+            show = show & ~mask(c == all(0))
         }
         let high = c & all(0x8000)
         if w.shade {
@@ -347,8 +357,8 @@ fn row(mut m: M, w: Paint, di: u32, n: u32, uv0: u64, c0: [i32; 3]) {
             let mixed = blend(old, c, w.mode)
             c = if w.tex != 0 { std.simd.u16x16.select(high != all(0), mixed | high, c) } else { mixed }
         }
-        if w.mchk { show = show & (old < all(0x8000)) }
-        std.simd.u16x16.store_slice(std.simd.u16x16.select(show, c | w.mset, old), mut m.vram, at)
+        if w.mchk { show = show & ~mask(old >= all(0x8000)) }
+        std.simd.u16x16.store_slice(((c | w.mset) & show) | (old & ~show), mut m.vram, at)
         i += 16
     }
 }

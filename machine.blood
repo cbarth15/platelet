@@ -63,7 +63,7 @@ pub struct M {
     // time, in CPU cycles
     pub cyc: u64,
     pub next: u64,
-    pub ev: [u64; 13],
+    pub ev: [u64; 16],
     pub done: bool,
     pub istat: u32,
     pub imask: u32,
@@ -213,7 +213,7 @@ pub fn reset(mut m: M) {
     m.c.pc = 0xBFC0_0000
     m.npc = 0xBFC0_0004
     m.sr = 0x40_0000
-    for i in 0..EVS { m.ev[i] = NEVER }
+    for i in 0..16u32 { m.ev[i] = NEVER }
     m.ev[EV_LINE] = 2153
     m.doff = true
     m.dv = 0x4_0010
@@ -281,24 +281,32 @@ pub fn events(mut m: M) needs { Sdl } {
         let t = m.ev[i]
         if t <= m.cyc {
             m.ev[i] = NEVER
-            match i {
-                0 => line_event(mut m, t)
-                1 => { for k in 0..3u32 { tmr_sync(mut m, k) } }
-                2 => cd_command(mut m)
-                3 => cd_second(mut m)
-                4 => cd_sector(mut m, t)
-                5 => {
-                    m.jirq = true
-                    raise(mut m, 0x80)
-                }
-                _ => dma_end(mut m, i - EV_DMA)
-            }
+            due(mut m, i, t)
         }
     }
-    tmr_plan(mut m)
     let n = NEVER
-    for i in 0..EVS { if m.ev[i] < n { n = m.ev[i] } }
+    for i in 0..16u32 { n = std.num.min(n, m.ev[i]) }
     m.next = n
+}
+
+/// Apart from the loop above, which would have no registers left.
+@inline(never)
+fn due(mut m: M, i: u32, t: u64) needs { Sdl } {
+    match i {
+        0 => line_event(mut m, t)
+        1 => {
+            for k in 0..3u32 { tmr_sync(mut m, k) }
+            tmr_plan(mut m)
+        }
+        2 => cd_command(mut m)
+        3 => cd_second(mut m)
+        4 => cd_sector(mut m, t)
+        5 => {
+            m.jirq = true
+            raise(mut m, 0x80)
+        }
+        _ => dma_end(mut m, i - EV_DMA)
+    }
 }
 
 /// One scanline has passed.
@@ -373,7 +381,7 @@ fn tmr_add(mut m: M, i: u32, n: u32) {
     }
 }
 
-/// When does the next timer interrupt come?
+/// When does the next timer interrupt come? That only changes with a timer event or a write to a timer.
 @overflow(wrap)
 fn tmr_plan(mut m: M) {
     let best = NEVER
@@ -598,7 +606,7 @@ fn io_wr(mut m: M, p: u32, v0: u32, n: u32) {
                     }
                     _ => { m.ttgt[i] = v & 0xFFFF }
                 }
-                kick(mut m)
+                at(mut m, EV_TMR, 0)
             }
         }
     }
