@@ -40,6 +40,19 @@ pub struct Voice {
 priv const ADPCM_LAST: [i32; 8] = [0, 60, 115, 98, 122, 0, 0, 0]
 priv const ADPCM_OLDER: [i32; 8] = [0, 0, -52, -55, -60, 0, 0, 0]
 
+/// Decode the 4-bit sample in the low bits of `n`. `head` holds its block's shift and filter; `s1` and `s2` are the two
+/// samples before it.
+@overflow(wrap)
+@inline(always)
+pub fn decode_adpcm(n: u32, head: u32, mut s1: i32, mut s2: i32) {
+    let shift = (if (head & 15) > 12 { 9 } else { head & 15 }).to_i32()
+    let filter = (head >> 4) & 7
+    let t = (n << 12).to_i16().to_i32() >> shift
+    let s = std.num.clamp(t + ((s1 * ADPCM_LAST[filter] + s2 * ADPCM_OLDER[filter] + 32) >> 6), -32768, 32767)
+    s2 = s1
+    s1 = s
+}
+
 /// Does the program want to know when the sound hardware reaches some address?
 pub fn Spu.may_interrupt(spu: Spu) -> bool { (spu.registers[0xD5] & 0x40) != 0 }
 
@@ -101,18 +114,12 @@ priv fn decode_samples(mut m: Machine, i: u32) {
     let head = m.spu.ram[a].to_u32()
     let flag = m.spu.ram[a | 1].to_u32()
     if m.spu.may_interrupt() && ((m.spu.registers[0xD2].to_u32() << 3) & 0x7_FFF0) == a { m.raise(0x200) }
-    let sh = (if (head & 15) > 12 { 9 } else { head & 15 }).to_i32()
-    let (f0, f1) = (ADPCM_LAST[(head >> 4) & 7], ADPCM_OLDER[(head >> 4) & 7])
-    let s1 = m.spu.voices[i].samples[28].to_i32()
-    let s2 = m.spu.voices[i].samples[27].to_i32()
-    m.spu.voices[i].samples[0] = s1.to_i16()
+    let (s1, s2) = (m.spu.voices[i].samples[28].to_i32(), m.spu.voices[i].samples[27].to_i32())
+    m.spu.voices[i].samples[0] = m.spu.voices[i].samples[28]
     for k in 0..28u32 {
         let n = m.spu.ram[(a + 2 + (k >> 1)) & 0x7_FFFF].to_u32() >> ((k & 1) * 4)
-        let t = (n << 12).to_i16().to_i32() >> sh
-        let s = std.num.clamp(t + ((s1 * f0 + s2 * f1 + 32) >> 6), -32768, 32767)
-        s2 = s1
-        s1 = s
-        m.spu.voices[i].samples[(k + 1) & 31] = s.to_i16()
+        decode_adpcm(n, head, mut s1, mut s2)
+        m.spu.voices[i].samples[(k + 1) & 31] = s1.to_i16()
     }
     if (flag & 4) != 0 { m.spu.voices[i].repeat_address = a }
     m.spu.voices[i].address = a + 16
