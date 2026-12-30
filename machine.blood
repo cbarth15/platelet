@@ -13,24 +13,45 @@ pub const EV_SIO: u32 = 5
 pub const EV_DMA: u32 = 6
 pub const EVS: u32 = 13
 
+/// What recompiled code touches, in C layout: jit.blood knows these offsets.
+@repr(C)
+pub struct Core {
+    pub r: [u32; 32], pub hi: u32, pub lo: u32, pub pc: u32,
+    /// Cycles left until the next event; then notes from a waiting loop: its branch and its block.
+    pub left: i32, pub at: u32, pub block: u32,
+    /// GTE data and control registers.
+    pub gd: [u32; 32], pub gc: [u32; 32],
+    pub scr: [u32; 256], pub ram: [u32; 524288]
+}
+
 pub struct M {
-    pub ram: [u32; 524288] = [0; 524288]
+    pub c: Core = Core { r: [0; 32], hi: 0, lo: 0, pc: 0xBFC0_0000, left: 0, at: 0, block: 0, gd: [0; 32], gc: [0; 32], scr: [0; 256], ram: [0; 524288] }
     pub bios: [u32; 131072] = [0; 131072]
     pub vram: [u16; 524288] = [0; 524288]
     pub sram: [u8; 524288] = [0; 524288]
     pub card: [u8; 131072] = [0; 131072]
-    pub scr: [u32; 256] = [0; 256]
     // CPU
-    pub r: [u32; 32] = [0; 32]
-    pub hi: u32 = 0
-    pub lo: u32 = 0
-    pub pc: u32 = 0xBFC0_0000
     pub npc: u32 = 0xBFC0_0004
     pub sr: u32 = 0x0040_0000
     pub cause: u32 = 0
     pub epc: u32 = 0
     /// Short backward branches known to do real work, by address.
     pub busy: [u32; 64] = [0; 64]
+    // recompiler
+    pub jit: bool = false
+    pub code: Vec<u8> = []
+    /// Where the usable part of `code` starts, in the vector and in memory.
+    pub cbase: u64 = 0
+    pub entry: u64 = 0
+    pub cn: u64 = 0
+    /// For each word of RAM, the offset of the code that starts there.
+    pub tab: Vec<u32> = []
+    pub blk: Vec<Block> = []
+    pub page: [bool; 512] = [false; 512]
+    pub cold: Vec<Cold> = []
+    pub acc: u32 = 0
+    pub known: u32 = 1
+    pub kv: [u32; 32] = [0; 32]
     // time, in CPU cycles
     pub cyc: u64 = 0
     pub next: u64 = 0
@@ -47,9 +68,6 @@ pub struct M {
     // DMA
     pub dma: [u32; 32] = [0; 32]
     pub mpend: bool = false
-    // GTE data and control registers
-    pub gd: [u32; 32] = [0; 32]
-    pub gc: [u32; 32] = [0; 32]
     // GPU
     pub gb: [u32; 16] = [0; 16]
     pub gn: u32 = 0
@@ -173,10 +191,10 @@ pub struct Track { pub start: u32, pub pre: u32, pub file: u64, pub off: u64, pu
 // ---- plain memory ----
 
 @inline(always)
-pub fn ram32(m: M, p: u32) -> u32 { m.ram[(p >> 2) & 0x7_FFFF] }
+pub fn ram32(m: M, p: u32) -> u32 { m.c.ram[(p >> 2) & 0x7_FFFF] }
 
 @inline(always)
-pub fn ram_w32(mut m: M, p: u32, v: u32) { m.ram[(p >> 2) & 0x7_FFFF] = v }
+pub fn ram_w32(mut m: M, p: u32, v: u32) { m.c.ram[(p >> 2) & 0x7_FFFF] = v }
 
 @inline(always)
 pub fn bios32(m: M, p: u32) -> u32 { m.bios[(p >> 2) & 0x1_FFFF] }
@@ -193,7 +211,7 @@ pub fn put(old: u32, p: u32, v: u32, n: u32) -> u32 {
 /// Everything that isn't main RAM. `p` is a physical address, `n` the size in bytes.
 @overflow(wrap) @inline(never)
 pub fn slow_rd(mut m: M, p: u32, n: u32) -> u32 {
-    if (p >> 10) == 0x7E000 { return m.scr[(p >> 2) & 255] >> ((p & 3) * 8) }
+    if (p >> 10) == 0x7E000 { return m.c.scr[(p >> 2) & 255] >> ((p & 3) * 8) }
     if (p >> 12) == 0x1F801 { return io_rd(mut m, p & 0xFFF, n) }
     if (p >> 19) == 0x3F8 { return bios32(m, p) >> ((p & 3) * 8) }
     0xFFFF_FFFF
@@ -201,7 +219,7 @@ pub fn slow_rd(mut m: M, p: u32, n: u32) -> u32 {
 
 @overflow(wrap) @inline(never)
 pub fn slow_wr(mut m: M, p: u32, v: u32, n: u32) {
-    if (p >> 10) == 0x7E000 { m.scr[(p >> 2) & 255] = put(m.scr[(p >> 2) & 255], p, v, n) }
+    if (p >> 10) == 0x7E000 { m.c.scr[(p >> 2) & 255] = put(m.c.scr[(p >> 2) & 255], p, v, n) }
     else if (p >> 12) == 0x1F801 { io_wr(mut m, p & 0xFFF, v, n) }
 }
 
@@ -410,11 +428,14 @@ fn dma_go(mut m: M, ch: u32) {
                 }
             }
         }
-        3 => { for _ in 0..n {
-            let v = cd_word(mut m)
-            ram_w32(mut m, a, v)
-            a += step
-        } }
+        3 => {
+            for _ in 0..n {
+                let v = cd_word(mut m)
+                ram_w32(mut m, a, v)
+                a += step
+            }
+            if m.page[(base >> 12) & 511] || m.page[(a >> 12) & 511] { jit_check(mut m) }
+        }
         4 => { for _ in 0..n {
             let t = m.staddr & 0x7_FFFC
             if (ctl & 1) != 0 {

@@ -34,6 +34,7 @@ platelet: a tiny PlayStation emulator
 
   --intro         play the BIOS intro instead of starting the disc at once
   --card FILE     memory card (default: the game's name with .mcd)
+  --nojit         interpret everything, for finding bugs
   --tty           print what the program prints
   --headless N    run N frames as fast as possible, without a window
   --shot FILE     with --headless, save the last frame as a .ppm
@@ -46,7 +47,7 @@ platelet: a tiny PlayStation emulator
 """
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Sdl } {
+    provide { std.sys.Host, std.Unsafe, Sdl, Sys, Jit } {
         try {
             start()?
             0
@@ -67,13 +68,14 @@ pub fn main() -> u8 {
     }
 }
 
-fn start() needs { Sdl, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+fn start() needs { Sdl, Sys, Jit, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let m = M {}
     let args = std.os.args()
     let (bios, game, card, shot, vram, wav) = ("", "", "", "", "", "")
     let press: Vec<(u32, u32)> = []
     let limit: u64 = 0
     let intro = false
+    let slow = false
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
@@ -95,6 +97,7 @@ fn start() needs { Sdl, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys
                 i -= 1
                 match a {
                     "--intro" => { intro = true }
+                    "--nojit" => { slow = true }
                     "--tty" => { m.tty = true }
                     _ => {
                         if a.starts_with("-") {
@@ -135,6 +138,7 @@ fn start() needs { Sdl, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys
         for k in 0..std.num.min(c.len(), 131072) { m.card[k] = c[k] }
     }
     m.ev[EV_LINE] = 2153
+    if !slow { jit_start(mut m) }
     if limit > 0 { headless(mut m, disc, limit, shot, vram, wav, press)? } else { play(mut m, disc, card)? }
 }
 
@@ -207,7 +211,7 @@ fn picture(m: M) -> std.bytes.Bytes {
 }
 
 @overflow(wrap)
-fn headless(mut m: M, d: Vec<std.ReadMap>, limit: u64, shot: str, vram: str, wav: str, press: Vec<(u32, u32)>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn headless(mut m: M, d: Vec<std.ReadMap>, limit: u64, shot: str, vram: str, wav: str, press: Vec<(u32, u32)>) needs { Jit, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let snd = std.bytes.Bytes.new()
     let t0 = std.perf.now_ns()
     for _ in 0..limit {
@@ -220,7 +224,7 @@ fn headless(mut m: M, d: Vec<std.ReadMap>, limit: u64, shot: str, vram: str, wav
     }
     let ms = (std.perf.now_ns() - t0) / 1_000_000
     let pc = ""
-    std.enc.push_hex(mut pc, [(m.pc >> 24).to_u8(), (m.pc >> 16).to_u8(), (m.pc >> 8).to_u8(), m.pc.to_u8()], 4)
+    std.enc.push_hex(mut pc, [(m.c.pc >> 24).to_u8(), (m.c.pc >> 16).to_u8(), (m.c.pc >> 8).to_u8(), m.c.pc.to_u8()], 4)
     std.sys.Stdio.eprintln("$limit frames in $ms ms, ${limit * 1000 / std.num.max(ms, 1)} fps, pc $pc")
     if !shot.is_empty() { std.sys.Fs.write(shot, std.bytes.Bytes.into_vec(move picture(m)))? }
     if !vram.is_empty() {
@@ -266,7 +270,7 @@ fn key(c: u32) -> u32 {
 const BUTTONS: [u16; 16] = [0x4000, 0x2000, 0x8000, 0x1000, 1, 0, 8, 2, 4, 0x400, 0x800, 0x10, 0x40, 0x80, 0x20, 0]
 
 @overflow(wrap)
-fn play(mut m: M, d: Vec<std.ReadMap>, card: str) needs { Sdl, std.sys.Fs } fails { std.sys.IoError } {
+fn play(mut m: M, d: Vec<std.ReadMap>, card: str) needs { Sdl, Jit, std.sys.Fs } fails { std.sys.IoError } {
     let _ = Sdl.init(0x2030)
     defer Sdl.quit()
     let win = Sdl.window(c"Platelet", 0x2FFF_0000, 0x2FFF_0000, 960, 720, 0x20)

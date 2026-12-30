@@ -35,23 +35,23 @@ fn exc(mut m: M, code: u32, pc: u32, next: u32) {
     let bd = next != pc + 4
     m.epc = if bd { pc - 4 } else { pc }
     m.cause = (m.cause & 0x300) | (code << 2) | (if bd { 0x8000_0000 } else { 0 })
-    m.pc = if (m.sr & 0x40_0000) != 0 { 0xBFC0_0180 } else { 0x8000_0080 }
-    m.npc = m.pc + 4
+    m.c.pc = if (m.sr & 0x40_0000) != 0 { 0xBFC0_0180 } else { 0x8000_0080 }
+    m.npc = m.c.pc + 4
     m.sr = (m.sr & ~0x3F) | ((m.sr << 2) & 0x3F)
 }
 
 /// Run until the start of the next vertical blank.
 @overflow(wrap)
-pub fn run(mut m: M, d: Vec<std.ReadMap>) {
+pub fn run(mut m: M, d: Vec<std.ReadMap>) needs { Jit } {
     m.done = false
     while !m.done {
-        burst(mut m)
+        while m.cyc < m.next { if m.jit && plain(m, m.c.pc, m.npc) { recompiled(mut m) } else { burst(mut m) } }
         events(mut m, d)
         if (m.istat & m.imask) != 0 && (m.sr & 0x401) == 0x401 {
             // A GTE command under an interrupt still runs; the BIOS then skips it.
-            let op = fetch(m, m.pc)
+            let op = fetch(m, m.c.pc)
             if (op >> 25) == 0x25 { gte(mut m, op) }
-            exc(mut m, 0, m.pc, m.npc)
+            exc(mut m, 0, m.c.pc, m.npc)
         }
     }
 }
@@ -68,14 +68,14 @@ fn trap(mut m: M, op: u32) {
             }
         }
         if m.exe.len() > 0x800 { load_exe(mut m) } else {
-            m.pc = m.r[31]
-            m.npc = m.pc + 4
+            m.c.pc = m.c.r[31]
+            m.npc = m.c.pc + 4
         }
     } else {
         // The table entry starts with "li $t0, address", which still has to happen.
-        m.r[8] = op.to_i16().to_u32()
-        let f = m.r[9] & 0xFF
-        if f == (if m.pc == 0xA4 { 0x3C } else { 0x3D }) { m.ttyb.push(m.r[4].to_u8()) }
+        m.c.r[8] = op.to_i16().to_u32()
+        let f = m.c.r[9] & 0xFF
+        if f == (if m.c.pc == 0xA4 { 0x3C } else { 0x3D }) { m.ttyb.push(m.c.r[4].to_u8()) }
     }
 }
 
@@ -92,13 +92,13 @@ fn load_exe(mut m: M) {
     let to = word(m.exe, 0x18)
     let n = std.num.min(word(m.exe, 0x1C).to_u64(), m.exe.len() - 0x800)
     for i in 0..n / 4 { ram_w32(mut m, to + i.to_u32() * 4, word(m.exe, 0x800 + i * 4)) }
-    m.pc = word(m.exe, 0x10)
-    m.npc = m.pc + 4
-    m.r[28] = word(m.exe, 0x14)
+    m.c.pc = word(m.exe, 0x10)
+    m.npc = m.c.pc + 4
+    m.c.r[28] = word(m.exe, 0x14)
     let sp = word(m.exe, 0x30) + word(m.exe, 0x34)
     if sp != 0 {
-        m.r[29] = sp
-        m.r[30] = sp
+        m.c.r[29] = sp
+        m.c.r[30] = sp
     }
 }
 
@@ -120,7 +120,7 @@ fn idle(mut m: M, pc: u32, top: u32, cyc: u64) -> u64 {
         if o == 0 { w |= bit << ((op >> 11) & 31) } else if (o & 0x38) == 8 || (o & 0x38) == 32 { w |= bit << ((op >> 16) & 31) }
         p += 4
     }
-    let v = m.r
+    let v = m.c.r
     let good = true
     let hit = false
     // The timeout: a word on the stack, or a register.
@@ -186,7 +186,7 @@ fn idle(mut m: M, pc: u32, top: u32, cyc: u64) -> u64 {
     if m.next <= cyc { return cyc }
     if down != 0 {
         let n = ((m.next - cyc) / (p - top).to_u64()).to_u32() * 2
-        if slot == 0 { m.r[down] = sooner(m.r[down], n) } else { ram_w32(mut m, slot, sooner(ram32(m, slot), n)) }
+        if slot == 0 { m.c.r[down] = sooner(m.c.r[down], n) } else { ram_w32(mut m, slot, sooner(ram32(m, slot), n)) }
     }
     m.next
 }
@@ -194,64 +194,69 @@ fn idle(mut m: M, pc: u32, top: u32, cyc: u64) -> u64 {
 @overflow(wrap) @inline
 fn sooner(c: u32, n: u32) -> u32 { if c > n { c - n } else { std.num.min(c, 1) } }
 
-/// The CPU, until the next event. The hot state lives in locals, so that it stays in registers.
+/// Can recompiled code take over here? Not in the BIOS ROM, in a delay slot, or with the cache isolated.
+@overflow(wrap) @inline(always)
+fn plain(m: M, pc: u32, nx: u32) -> bool { nx == pc + 4 && (pc & 0x1F80_0000) == 0 && (m.sr & 0x1_0000) == 0 }
+
+/// The interpreter, until the next event or until recompiled code can take over. The hot state lives in locals, so that it stays in registers.
 @overflow(wrap) @inline(never)
 fn burst(mut m: M) {
-    let pc = m.pc
+    let pc = m.c.pc
     let nx = m.npc
     let cyc = m.cyc
+    let jit = m.jit
     while cyc < m.next {
         let op = fetch(m, pc)
         let to = nx + 4
         cyc += 2
         let rt = (op >> 16) & 31
         let rd_ = (op >> 11) & 31
-        let a = m.r[(op >> 21) & 31]
-        let b = m.r[rt]
+        let a = m.c.r[(op >> 21) & 31]
+        let b = m.c.r[rt]
         let imm = op.to_i16().to_u32()
         let o = op >> 26
         match (if o == 0 { 64 | (op & 63) } else { o }) {
-            64 => { m.r[rd_] = b << ((op >> 6) & 31) }
-            66 => { m.r[rd_] = b >> ((op >> 6) & 31) }
-            67 => { m.r[rd_] = (b.to_i32() >> ((op >> 6) & 31).to_i32()).to_u32() }
-            68 => { m.r[rd_] = b << (a & 31) }
-            70 => { m.r[rd_] = b >> (a & 31) }
-            71 => { m.r[rd_] = (b.to_i32() >> (a & 31).to_i32()).to_u32() }
+            64 => { m.c.r[rd_] = b << ((op >> 6) & 31) }
+            66 => { m.c.r[rd_] = b >> ((op >> 6) & 31) }
+            67 => { m.c.r[rd_] = (b.to_i32() >> ((op >> 6) & 31).to_i32()).to_u32() }
+            68 => { m.c.r[rd_] = b << (a & 31) }
+            70 => { m.c.r[rd_] = b >> (a & 31) }
+            71 => { m.c.r[rd_] = (b.to_i32() >> (a & 31).to_i32()).to_u32() }
             72 => { to = a }
             73 => {
-                m.r[rd_] = to
+                m.c.r[rd_] = to
                 to = a
             }
-            80 => { m.r[rd_] = m.hi }
-            81 => { m.hi = a }
-            82 => { m.r[rd_] = m.lo }
-            83 => { m.lo = a }
+            80 => { m.c.r[rd_] = m.c.hi }
+            81 => { m.c.hi = a }
+            82 => { m.c.r[rd_] = m.c.lo }
+            83 => { m.c.lo = a }
             88 => {
                 let p = a.to_i32().to_i64() * b.to_i32().to_i64()
-                m.lo = p.to_u32()
-                m.hi = (p >> 32).to_u32()
+                m.c.lo = p.to_u32()
+                m.c.hi = (p >> 32).to_u32()
             }
             89 => {
                 let p = a.to_u64() * b.to_u64()
-                m.lo = p.to_u32()
-                m.hi = (p >> 32).to_u32()
+                m.c.lo = p.to_u32()
+                m.c.hi = (p >> 32).to_u32()
             }
             90 | 91 => divide(mut m, a, b, op & 1)
-            96 | 97 => { m.r[rd_] = a + b }
-            98 | 99 => { m.r[rd_] = a - b }
-            100 => { m.r[rd_] = a & b }
-            101 => { m.r[rd_] = a | b }
-            102 => { m.r[rd_] = a ^ b }
-            103 => { m.r[rd_] = ~(a | b) }
-            106 => { m.r[rd_] = if a.to_i32() < b.to_i32() { 1 } else { 0 } }
-            107 => { m.r[rd_] = if a < b { 1 } else { 0 } }
+            96 | 97 => { m.c.r[rd_] = a + b }
+            98 | 99 => { m.c.r[rd_] = a - b }
+            100 => { m.c.r[rd_] = a & b }
+            101 => { m.c.r[rd_] = a | b }
+            102 => { m.c.r[rd_] = a ^ b }
+            103 => { m.c.r[rd_] = ~(a | b) }
+            106 => { m.c.r[rd_] = if a.to_i32() < b.to_i32() { 1 } else { 0 } }
+            107 => { m.c.r[rd_] = if a < b { 1 } else { 0 } }
             1 => {
                 let neg = a.to_i32() < 0
-                if (rt & 0x1E) == 0x10 { m.r[31] = to }
+                if (rt & 0x1E) == 0x10 { m.c.r[31] = to }
                 if neg != ((rt & 1) != 0) { to = jump(mut m, mut cyc, pc, nx, imm) }
             }
             2 | 3 => {
-                if o == 3 { m.r[31] = to }
+                if o == 3 { m.c.r[31] = to }
                 to = (nx & 0xF000_0000) | ((op & 0x3FF_FFFF) << 2)
                 if pc - to < 128 && m.busy[(pc >> 2) & 63] != pc { cyc = idle(mut m, pc, to, cyc) }
             }
@@ -259,36 +264,37 @@ fn burst(mut m: M) {
             5 => { if a != b { to = jump(mut m, mut cyc, pc, nx, imm) } }
             6 => { if a.to_i32() <= 0 { to = jump(mut m, mut cyc, pc, nx, imm) } }
             7 => { if a.to_i32() > 0 { to = jump(mut m, mut cyc, pc, nx, imm) } }
-            8 | 9 => { m.r[rt] = a + imm }
-            10 => { m.r[rt] = if a.to_i32() < imm.to_i32() { 1 } else { 0 } }
-            11 => { m.r[rt] = if a < imm { 1 } else { 0 } }
-            12 => { m.r[rt] = a & (op & 0xFFFF) }
-            13 => { m.r[rt] = a | (op & 0xFFFF) }
-            14 => { m.r[rt] = a ^ (op & 0xFFFF) }
-            15 => { m.r[rt] = op << 16 }
-            32 => { m.r[rt] = rd(mut m, mut cyc, a + imm, 1).to_i8().to_u32() }
-            33 => { m.r[rt] = rd(mut m, mut cyc, a + imm, 2).to_i16().to_u32() }
-            35 => { m.r[rt] = rd(mut m, mut cyc, a + imm, 4) }
-            36 => { m.r[rt] = rd(mut m, mut cyc, a + imm, 1) & 0xFF }
-            37 => { m.r[rt] = rd(mut m, mut cyc, a + imm, 2) & 0xFFFF }
+            8 | 9 => { m.c.r[rt] = a + imm }
+            10 => { m.c.r[rt] = if a.to_i32() < imm.to_i32() { 1 } else { 0 } }
+            11 => { m.c.r[rt] = if a < imm { 1 } else { 0 } }
+            12 => { m.c.r[rt] = a & (op & 0xFFFF) }
+            13 => { m.c.r[rt] = a | (op & 0xFFFF) }
+            14 => { m.c.r[rt] = a ^ (op & 0xFFFF) }
+            15 => { m.c.r[rt] = op << 16 }
+            32 => { m.c.r[rt] = rd(mut m, mut cyc, a + imm, 1).to_i8().to_u32() }
+            33 => { m.c.r[rt] = rd(mut m, mut cyc, a + imm, 2).to_i16().to_u32() }
+            35 => { m.c.r[rt] = rd(mut m, mut cyc, a + imm, 4) }
+            36 => { m.c.r[rt] = rd(mut m, mut cyc, a + imm, 1) & 0xFF }
+            37 => { m.c.r[rt] = rd(mut m, mut cyc, a + imm, 2) & 0xFFFF }
             40 => wr(mut m, mut cyc, a + imm, b, 1)
             41 => wr(mut m, mut cyc, a + imm, b, 2)
             43 => wr(mut m, mut cyc, a + imm, b, 4)
             _ => {
-                m.pc = nx
+                m.c.pc = nx
                 m.npc = to
                 m.cyc = cyc
                 rare(mut m, op, pc, nx)
-                nx = m.pc
+                nx = m.c.pc
                 to = m.npc
                 cyc = m.cyc
             }
         }
-        m.r[0] = 0
+        m.c.r[0] = 0
         pc = nx
         nx = to
+        if jit && plain(m, pc, nx) { break }
     }
-    m.pc = pc
+    m.c.pc = pc
     m.npc = nx
     m.cyc = cyc
 }
@@ -304,15 +310,15 @@ fn jump(mut m: M, mut cyc: u64, pc: u32, nx: u32, imm: u32) -> u32 {
 @overflow(wrap) @inline(never)
 fn divide(mut m: M, a: u32, b: u32, unsigned: u32) {
     if b == 0 {
-        m.lo = if unsigned == 0 && a.to_i32() < 0 { 1 } else { 0xFFFF_FFFF }
-        m.hi = a
+        m.c.lo = if unsigned == 0 && a.to_i32() < 0 { 1 } else { 0xFFFF_FFFF }
+        m.c.hi = a
     } else if unsigned != 0 {
-        m.lo = a / b
-        m.hi = a % b
+        m.c.lo = a / b
+        m.c.hi = a % b
     } else {
         // In 64 bits, the smallest number can be divided by -1.
-        m.lo = (a.to_i32().to_i64() / b.to_i32().to_i64()).to_u32()
-        m.hi = (a.to_i32().to_i64() % b.to_i32().to_i64()).to_u32()
+        m.c.lo = (a.to_i32().to_i64() / b.to_i32().to_i64()).to_u32()
+        m.c.hi = (a.to_i32().to_i64() % b.to_i32().to_i64()).to_u32()
     }
 }
 
@@ -321,7 +327,7 @@ fn divide(mut m: M, a: u32, b: u32, unsigned: u32) {
 fn rare(mut m: M, op: u32, pc: u32, nx: u32) {
     let rt = (op >> 16) & 31
     let reg = (op >> 11) & 31
-    let at = m.r[(op >> 21) & 31] + op.to_i16().to_u32()
+    let at = m.c.r[(op >> 21) & 31] + op.to_i16().to_u32()
     match op >> 26 {
         16 => cop0(mut m, op, rt, reg)
         18 => cop2(mut m, op, rt, reg)
@@ -350,7 +356,7 @@ fn cop0(mut m: M, op: u32, rt: u32, reg: u32) {
     match (op >> 21) & 31 {
         0 => {
             let pend: u32 = if (m.istat & m.imask) != 0 { 0x400 } else { 0 }
-            m.r[rt] = match reg {
+            m.c.r[rt] = match reg {
                 12 => m.sr
                 13 => (m.cause & ~0x400) | pend
                 14 => m.epc
@@ -359,8 +365,12 @@ fn cop0(mut m: M, op: u32, rt: u32, reg: u32) {
             }
         }
         4 => {
-            if reg == 12 { m.sr = m.r[rt] }
-            if reg == 13 { m.cause = (m.cause & ~0x300) | (m.r[rt] & 0x300) }
+            if reg == 12 {
+                m.sr = m.c.r[rt]
+                // The BIOS isolates the cache to flush it, which programs ask for after changing code.
+                if (m.sr & 0x1_0000) != 0 { jit_check(mut m) }
+            }
+            if reg == 13 { m.cause = (m.cause & ~0x300) | (m.c.r[rt] & 0x300) }
             kick(mut m)
         }
         16 => {
@@ -378,10 +388,10 @@ fn cop2(mut m: M, op: u32, rt: u32, reg: u32) {
         return
     }
     match (op >> 21) & 31 {
-        0 => { m.r[rt] = gte_get(m, reg) }
-        2 => { m.r[rt] = gte_cget(m, reg) }
-        4 => gte_set(mut m, reg, m.r[rt])
-        6 => gte_cset(mut m, reg, m.r[rt])
+        0 => { m.c.r[rt] = gte_get(m, reg) }
+        2 => { m.c.r[rt] = gte_cget(m, reg) }
+        4 => gte_set(mut m, reg, m.c.r[rt])
+        6 => gte_cset(mut m, reg, m.c.r[rt])
         _ => {}
     }
 }
@@ -392,10 +402,10 @@ fn unaligned(mut m: M, op: u32, a: u32, rt: u32) {
     let c = m.cyc
     let w = rd(mut m, mut c, a & ~3, 4)
     let s = (a & 3) * 8
-    let b = m.r[rt]
+    let b = m.c.r[rt]
     match op >> 26 {
-        34 => { m.r[rt] = (w << (24 - s)) | (b & (0xFF_FFFF >> s)) }
-        38 => { m.r[rt] = (w >> s) | (b & ~(0xFFFF_FFFF >> s)) }
+        34 => { m.c.r[rt] = (w << (24 - s)) | (b & (0xFF_FFFF >> s)) }
+        38 => { m.c.r[rt] = (w >> s) | (b & ~(0xFFFF_FFFF >> s)) }
         42 => wr(mut m, mut c, a & ~3, (b >> (24 - s)) | (w & (0xFFFF_FF00 << s)), 4)
         _ => wr(mut m, mut c, a & ~3, (b << s) | (w & ~(0xFFFF_FFFF << s)), 4)
     }
