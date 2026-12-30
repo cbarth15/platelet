@@ -81,6 +81,10 @@ differences in the picture.
 compares with the console recordings in ps1-tests (needs Python with NumPy and Pillow).
 `platelet-bench FRAMES PREFIX PRESSES [options] GAME` runs without a window at full speed; see `bench.blood`.
 
+## License
+
+[MIT](LICENSE)
+
 ---
 
 Not affiliated with Sony. "PlayStation" is a trademark of Sony Interactive Entertainment. No BIOS or game files are
