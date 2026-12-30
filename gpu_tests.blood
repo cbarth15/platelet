@@ -1,0 +1,17 @@
+namespace platelet
+
+test "transparency follows the four modes and never overflows" {
+    let (white, grey) = (splat16(0x7FFF), splat16(0x4210))
+    assert std.simd.u16x16.lane(blend(white, splat16(0), 0), 3) == 0x3DEF
+    assert std.simd.u16x16.lane(blend(white, grey, 1), 3) == 0x7FFF
+    assert std.simd.u16x16.lane(blend(grey, white, 2), 3) == 0
+    assert std.simd.u16x16.lane(blend(grey, splat16(0x1084), 3), 3) == 0x4631
+}
+
+test "an edge passes through both of its ends" {
+    for h in 1..200i32 {
+        let k = slope(37 - h, h)
+        assert edge(100, k, 0) == 100
+        assert edge(100, k, h) == 137 - h
+    }
+}

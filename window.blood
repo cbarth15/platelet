@@ -1,0 +1,147 @@
+/// The window, with sound and controls.
+namespace platelet
+
+// SDL's events, and the keys that aren't buttons.
+priv const QUIT: u32 = 0x100
+priv const KEY_DOWN: u32 = 0x300
+priv const KEY_UP: u32 = 0x301
+priv const CONTROLLER_AXIS: u32 = 0x650
+priv const CONTROLLER_DOWN: u32 = 0x651
+priv const CONTROLLER_UP: u32 = 0x652
+priv const CONTROLLER_ADDED: u32 = 0x653
+priv const KEY_ESCAPE: u32 = 41
+priv const KEY_TAB: u32 = 43
+priv const KEY_F11: u32 = 68
+
+/// The pad's bit for each of SDL's controller buttons.
+priv const BUTTONS: [u32; 16] = [0x4000, 0x2000, 0x8000, 0x1000, 1, 0, 8, 2, 4, 0x400, 0x800, 0x10, 0x40, 0x80, 0x20, 0]
+
+/// The pad's bit for a key, by scancode.
+priv fn button_for_key(key: u32) -> u32 {
+    match key {
+        42 => 0x0001 // Backspace: select
+        40 => 0x0008 // Enter: start
+        82 => 0x0010 // up
+        79 => 0x0020 // right
+        81 => 0x0040 // down
+        80 => 0x0080 // left
+        30 => 0x0100 // 1: L2
+        31 => 0x0200 // 2: R2
+        20 => 0x0400 // Q: L1
+        26 => 0x0800 // W: R1
+        22 => 0x1000 // S: triangle
+        27 => 0x2000 // X: circle
+        29 => 0x4000 // Z: cross
+        4 => 0x8000 // A: square
+        _ => 0
+    }
+}
+
+/// It has to be closed in the end.
+pub linear struct Window {
+    priv window: u64
+    priv renderer: u64
+    /// For the usual 15-bit pictures, and for the 24-bit ones of films.
+    priv texture15: u64
+    priv texture24: u64
+    priv speaker: u32
+    /// When the next frame should start, in SDL's ticks.
+    priv next_frame: u64 = 0
+    priv full_screen: bool = false
+    /// Fast forward.
+    pub fast: bool = false
+    pub closed: bool = false
+}
+
+pub fn Window.open() -> Window needs { Sdl } {
+    // Sound, video and controllers.
+    let _ = Sdl.init(0x10 | 0x20 | 0x2000)
+    let centered: i32 = 0x2FFF_0000
+    let window = Sdl.create_window(c"Platelet", centered, centered, 960, 720, 0x20)
+    let renderer = Sdl.create_renderer(window, -1, 0)
+    let _ = Sdl.set_logical_size(renderer, 640, 480)
+    // VRAM already is a 1555 picture, so it goes to the screen as it is; only film frames need the second texture.
+    let texture15 = Sdl.create_texture(renderer, 0x1553_0F02, 1, 640, 512)
+    let texture24 = Sdl.create_texture(renderer, 0x1710_1803, 1, 640, 512)
+    let speaker = Sdl.open_audio(0, 0, AudioSpec {}, 0, 0)
+    Sdl.pause_audio(speaker, 0)
+    Window { window, renderer, texture15, texture24, speaker }
+}
+
+pub fn Window.close(move w: Window) needs { Sdl } {
+    let Window { .. } = move w
+    // Also closes everything that it opened.
+    Sdl.quit()
+}
+
+/// Take in what happened to the keys, the controllers and the window.
+pub fn Window.read_input(mut w: Window, mut sio: Sio) needs { Sdl } {
+    let event: [u8; 64] = [0; 64]
+    while Sdl.poll_event(mut event) != 0 {
+        let kind = word_at(event, 0)
+        match kind {
+            QUIT => { w.closed = true }
+            KEY_DOWN | KEY_UP => {
+                let repeated = event[13] != 0
+                match word_at(event, 16) {
+                    KEY_ESCAPE => { w.closed = true }
+                    KEY_TAB => { w.fast = kind == KEY_DOWN }
+                    KEY_F11 => { if kind == KEY_DOWN && !repeated { w.toggle_full_screen() } }
+                    key => sio.set_buttons(button_for_key(key), kind == KEY_DOWN)
+                }
+            }
+            CONTROLLER_DOWN | CONTROLLER_UP => sio.set_buttons(BUTTONS[event[12] & 15], kind == CONTROLLER_DOWN)
+            CONTROLLER_AXIS => {
+                // Sticks act as the direction pad, triggers as L2 and R2.
+                let (low, high): (u32, u32) = match event[12] {
+                    0 => (0x80, 0x20)
+                    1 => (0x10, 0x40)
+                    4 => (0, 0x100)
+                    5 => (0, 0x200)
+                    _ => (0, 0)
+                }
+                let value = word_at(event, 16).to_i16()
+                sio.set_buttons(low, value < -16000)
+                sio.set_buttons(high, value > 16000)
+            }
+            CONTROLLER_ADDED => { let _ = Sdl.open_controller(word_at(event, 8).to_i32()) }
+            _ => {}
+        }
+    }
+}
+
+priv fn Window.toggle_full_screen(mut w: Window) needs { Sdl } {
+    w.full_screen = !w.full_screen
+    let _ = Sdl.set_full_screen(w.window, if w.full_screen { 0x1001 } else { 0 })
+}
+
+/// Show the console's picture.
+pub fn Window.show(w: Window, gpu: Gpu) needs { Sdl } {
+    let _ = Sdl.clear(w.renderer)
+    if !gpu.display_off {
+        let screen = gpu.screen()
+        let texture = if (gpu.display_mode & 0x10) != 0 { w.texture24 } else { w.texture15 }
+        let part: [i32; 4] = [0, 0, screen.width.to_i32(), screen.height.to_i32()]
+        let _ = Sdl.update_texture(texture, part, gpu.vram[screen.start..524288], 2048)
+        let _ = Sdl.copy_texture(w.renderer, texture, part, 0)
+    }
+    Sdl.present(w.renderer)
+}
+
+/// Play the sound of a frame, and wait until it's time for the next one.
+///
+/// A frame lasts as long as its sound. Going 1/64 faster or slower keeps 30 to 60 ms of it waiting; when that's nearly
+/// gone, the next frame comes at once.
+pub fn Window.play(mut w: Window, spu: Spu) needs { Sdl } {
+    let _ = Sdl.queue_audio(w.speaker, spu.output, spu.output_len * 4)
+    let waiting = Sdl.queued_audio(w.speaker) / 4
+    let length = spu.output_len.to_u64() * Sdl.ticks_per_second() / 44_100
+    let now = Sdl.ticks()
+    let next = w.next_frame + length
+    if waiting < 512 && w.speaker != 0 { next -= length } else if waiting < 1323 && w.speaker != 0 { next -= length / 64 }
+    if waiting > 2646 { next += length / 64 }
+    // After a break, start afresh.
+    if next + length * 4 < now || next > now + length * 4 { next = now }
+    w.next_frame = next
+    while Sdl.ticks() < next { Sdl.delay(1) }
+}

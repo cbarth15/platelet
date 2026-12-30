@@ -1,363 +1,47 @@
-/// Platelet, a simple, fast and very small PlayStation emulator. Speed and size come before game compatibility.
+/// Platelet, a simple, fast and small PlayStation emulator. Speed comes before game compatibility.
 ///
-/// This is the front end: command line, discs, and an SDL2 window with sound and controls.
-/// The program is linked without Blood's runtime (see build.sh), so there is no heap here, and no `str`.
+/// This is the program with a window. The console itself is a `Machine` (machine.blood), and bench/main.blood runs one
+/// without a window.
 namespace platelet
 
-priv extern service Sdl {
-    fn init(flags: u32) -> i32 = "SDL_Init"
-    fn quit() -> () = "SDL_Quit"
-    fn delay(ms: u32) -> () = "SDL_Delay"
-    fn ticks() -> u64 = "SDL_GetPerformanceCounter"
-    fn second() -> u64 = "SDL_GetPerformanceFrequency"
-    fn error(flags: u32, title: std.ffi.CStr, text: std.ffi.CStr, w: u64) -> i32 = "SDL_ShowSimpleMessageBox"
-    fn window(title: std.ffi.CStr, x: i32, y: i32, w: i32, h: i32, flags: u32) -> u64 = "SDL_CreateWindow"
-    fn fullscreen(w: u64, flags: u32) -> i32 = "SDL_SetWindowFullscreen"
-    fn renderer(w: u64, index: i32, flags: u32) -> u64 = "SDL_CreateRenderer"
-    fn logical(r: u64, w: i32, h: i32) -> i32 = "SDL_RenderSetLogicalSize"
-    fn texture(r: u64, format: u32, access: i32, w: i32, h: i32) -> u64 = "SDL_CreateTexture"
-    fn update(t: u64, @ptr rect: [i32], @ptr px: [u16], pitch: i32) -> i32 = "SDL_UpdateTexture"
-    fn clear(r: u64) -> i32 = "SDL_RenderClear"
-    fn draw(r: u64, t: u64, @ptr src: [i32], dst: u64) -> i32 = "SDL_RenderCopy"
-    fn present(r: u64) -> () = "SDL_RenderPresent"
-    fn poll(@ptr mut e: [u8]) -> i32 = "SDL_PollEvent"
-    fn audio(name: u64, capture: i32, @ptr want: [u8], got: u64, change: i32) -> u32 = "SDL_OpenAudioDevice"
-    fn pause(dev: u32, on: i32) -> () = "SDL_PauseAudioDevice"
-    fn queue(dev: u32, @ptr data: [i16], bytes: u32) -> i32 = "SDL_QueueAudio"
-    fn queued(dev: u32) -> u32 = "SDL_GetQueuedAudioSize"
-    fn joystick(i: i32) -> u64 = "SDL_GameControllerOpen"
-    fn open(@ptr path: [u8], mode: std.ffi.CStr) -> u64 = "SDL_RWFromFile"
-    fn size(f: u64) -> i64 = "SDL_RWsize"
-    fn seek(f: u64, at: i64, from: i32) -> i64 = "SDL_RWseek"
-    fn read(f: u64, @ptr mut b: [u8], size: u64, n: u64) -> u64 = "SDL_RWread"
-    fn read_words(f: u64, @ptr mut b: [u32], size: u64, n: u64) -> u64 = "SDL_RWread"
-    fn write(f: u64, @ptr b: [u8], size: u64, n: u64) -> u64 = "SDL_RWwrite"
-    fn close(f: u64) -> i32 = "SDL_RWclose"
-    fn folder(org: std.ffi.CStr, app: std.ffi.CStr) -> u64 = "SDL_GetPrefPath"
-    /// Copy C strings and pointers from raw addresses.
-    fn copy(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "SDL_strlcpy"
-    fn pointers(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memmove"
-    fn print(f: i32, @ptr b: [u8], n: u64) -> i64 = "write"
-}
+/// `run_console`, called the way C would. That turns the address of the console's memory into a `mut Machine`.
+priv extern service Console { fn run(machine: u64) -> u8 = "platelet_run" }
 
-priv extern service Again {
-    fn go(m: u64, argc: i32, argv: u64) -> i32 = "platelet_run"
-}
-
-priv const HELP: str = """
-platelet: a tiny, fast PlayStation emulator that many games won't run on
-
-  platelet [--bios FILE] [--card FILE] [--intro] [--nojit] [--tty] GAME
-
-GAME is a .cue, .bin or .exe. The BIOS is taken from bios.bin in
-~/.local/share/platelet unless you name another, and the memory card
-is a .mcd file next to the game. --intro plays the BIOS intro.
-
-Arrows, Z cross, X circle, A square, S triangle, Q W 1 2 shoulders,
-Enter start, Backspace select, Tab fast forward, F11 full screen, Esc quit
-
-"""
-
-/// The whole console is one block of zeroed memory from the system.
-@export("platelet_main")
-pub fn platelet_main(argc: i32, argv: u64) -> i32 {
-    provide { Sys, Again } { Again.go(Sys.map(0, std.mem.size_of<Machine>(), 3, 0x22, -1, 0), argc, argv) }
+pub fn main() -> u8 {
+    provide { Sys, Console } { Console.run(Machine.allocate()) }
 }
 
 @export("platelet_run")
-pub fn platelet_run(mut m: Machine, argc: i32, argv: u64) -> i32 {
-    provide { Sdl, Sys } {
-        if !setup(mut m, argc, argv, 1) { return 1 }
+pub fn run_console(mut m: Machine) -> u8 {
+    provide { Sdl, Sys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let .Some(options) = Options.parse(std.os.args()) else {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        m.load(options) catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln(message)
+                let _ = Sdl.show_message(0x10, c"Platelet", "$message\0", 0)
+                return 1
+            }
+        }
         // Unsafe only for the recompiler: see `Jit`.
-        provide { std.Unsafe, Jit } { play(mut m) }
+        provide { std.Unsafe, Jit } { play(mut m, options.card_path()) }
         0
     }
 }
 
-// ---- files and options ----
-
-/// Bytes up to the first zero.
-priv fn length(b: [u8]) -> u32 {
-    let n: u32 = 0
-    while n < 1023 && b[n] != 0 { n += 1 }
-    n
-}
-
-priv fn ends(b: [u8], n: u32, a: u8, c: u8, d: u8) -> bool {
-    n > 4 && (b[n - 3] | 32) == a && (b[n - 2] | 32) == c && (b[n - 1] | 32) == d
-}
-
-/// `m.path` = `m.name` up to `n`, then a suffix.
-@overflow(wrap)
-priv fn beside(mut m: Machine, n: u32, end: [u8]) {
-    m.path = m.name
-    for i in 0..end.len().to_u32() { m.path[(n + i) & 1023] = end[i] }
-}
-
-/// Read the command line, from argument `first` on, and load what it names. False if that's impossible.
-@overflow(wrap)
-pub fn setup(mut m: Machine, argc: i32, argv: u64, first: u32) -> bool needs { Sdl, Sys } {
-    m.reset()
-    let argn = std.num.min(argc.to_u32(), 63)
-    let _ = Sdl.pointers(mut m.arg, argv, argn.to_u64() * 8)
-    let (bios, card): (u64, u64) = (0, 0)
-    let (intro, slow, named) = (false, false, false)
-    let i = first
-    while i < argn {
-        let o: [u8; 1024] = [0; 1024]
-        let _ = Sdl.copy(mut o, m.arg[i & 63], 1024)
-        i += 1
-        if o[0] == '-' && o[1] == '-' {
-            match o[2] {
-                'b' | 'c' => {
-                    if o[2] == 'b' { bios = m.arg[i & 63] } else { card = m.arg[i & 63] }
-                    i += 1
-                }
-                'i' => { intro = true }
-                'n' => { slow = true }
-                't' => { m.tty.enabled = true }
-                _ => { named = false; break }
-            }
-        } else {
-            m.name = o
-            named = true
-        }
-    }
-    if !named && !intro {
-        let _ = Sdl.print(2, HELP, HELP.len())
-        return false
-    }
-    // The BIOS.
-    if bios != 0 { let _ = Sdl.copy(mut m.path, bios, 1024) } else {
-        let _ = Sdl.copy(mut m.path, Sdl.folder(c"", c"platelet"), 1000)
-        let n = length(m.path)
-        let end: [u8] = "bios.bin"
-        for k in 0..8u32 { m.path[(n + k) & 1023] = end[k] }
-    }
-    let f = Sdl.open(m.path, c"rb")
-    if f == 0 || Sdl.read_words(f, mut m.bios, 4, 131072) != 131072 { return sorry(c"No BIOS. Put one at ~/.local/share/platelet/bios.bin, or name it with --bios.") }
-    let _ = Sdl.close(f)
-    // The game.
-    let n = length(m.name)
-    if named {
-        if ends(m.name, n, 'c', 'u', 'e') { if !cue(mut m) { return sorry(c"Can't read this cue sheet, or a file it names.") } } else {
-            let f = Sdl.open(m.name, c"rb")
-            if f == 0 { return sorry(c"Can't open the game.") }
-            if ends(m.name, n, 'e', 'x', 'e') { m.program_len = Sdl.read(f, mut m.program, 1, 2099200).to_u32() } else {
-                m.cd.files[0] = f
-                m.cd.track_count = 1
-                m.cd.leadout = (Sdl.size(f) / 2352).to_u32()
-            }
-        }
-        if !intro { m.bios[0x6000] = TRAP_SHELL }
-    }
-    // The memory card.
-    if card != 0 { let _ = Sdl.copy(mut m.path, card, 1024) } else { beside(mut m, n, ".mcd") }
-    m.name = m.path
-    m.sio.format_card()
-    let f = Sdl.open(m.name, c"rb")
-    if f != 0 {
-        let _ = Sdl.read(f, mut m.sio.card, 1, 131072)
-        let _ = Sdl.close(f)
-    }
-    if !slow { m.jit.start() }
-    true
-}
-
-priv fn sorry(text: std.ffi.CStr) -> bool needs { Sdl } {
-    let _ = Sdl.error(0x10, c"Platelet", text, 0)
-    false
-}
-
-/// The next number in the cue sheet, after anything else on the line.
-@overflow(wrap)
-priv fn number(m: Machine, mut i: u32) -> u32 {
-    while m.program[i] != 10 && m.program[i] != 0 && (m.program[i] < '0' || m.program[i] > '9') { i += 1 }
-    let v: u32 = 0
-    while m.program[i] >= '0' && m.program[i] <= '9' {
-        v = v * 10 + (m.program[i] - '0').to_u32()
-        i += 1
-    }
-    v
-}
-
-/// Read a cue sheet: one file for all tracks, or one for each. Nothing needs `m.exe` now, so it holds the text.
-@overflow(wrap)
-priv fn cue(mut m: Machine) -> bool needs { Sdl } {
-    let f = Sdl.open(m.name, c"rb")
-    if f == 0 { return false }
-    let end = Sdl.read(f, mut m.program, 1, 65536).to_u32()
-    let _ = Sdl.close(f)
-    let dir = length(m.name)
-    while dir > 0 && m.name[(dir - 1) & 1023] != '/' { dir -= 1 }
-    let (files, base, size): (u32, u32, u32) = (0, 0, 0)
-    let pre = NOWHERE
-    let i: u32 = 0
-    while i < end {
-        while m.program[i] == ' ' || m.program[i] == 9 { i += 1 }
-        let word = m.program[i].to_u32() | (m.program[i + 1].to_u32() << 8)
-        if word == 0x4946 {
-            // FILE "name" BINARY
-            while i < end && m.program[i] != '"' { i += 1 }
-            i += 1
-            let k: u32 = if m.program[i] == '/' { 0 } else { dir }
-            m.path = m.name
-            while i < end && m.program[i] != '"' {
-                m.path[k & 1023] = m.program[i]
-                i += 1
-                k += 1
-            }
-            m.path[k & 1023] = 0
-            let f = Sdl.open(m.path, c"rb")
-            if f == 0 || files == 100 { return false }
-            m.cd.files[files] = f
-            files += 1
-            base += size
-            size = (Sdl.size(f) / 2352).to_u32()
-        } else if word == 0x5254 { pre = NOWHERE } else if word == 0x4E49 {
-            // INDEX nn mm:ss:ff
-            let index = number(m, mut i)
-            let at = (number(m, mut i) * 60 + number(m, mut i)) * 75 + number(m, mut i)
-            if index == 0 { pre = base + at }
-            if index == 1 && files > 0 && m.cd.track_count < 100 {
-                m.cd.tracks[m.cd.track_count] = Track { start: base + at, pre: if pre == NOWHERE { base + at } else { pre }, file: files - 1, off: at }
-                m.cd.track_count += 1
-            }
-        }
-        while i < end && m.program[i] != 10 { i += 1 }
-        i += 1
-    }
-    m.cd.leadout = base + size
-    m.cd.track_count > 0
-}
-
-pub fn save_card(mut m: Machine) needs { Sdl } {
-    let f = Sdl.open(m.name, c"wb")
-    if f == 0 { return }
-    let _ = Sdl.write(f, m.sio.card, 1, 131072)
-    let _ = Sdl.close(f)
-    m.sio.card_changed = false
-}
-
-pub fn flush_tty(mut m: Machine) needs { Sdl } {
-    let _ = Sdl.print(1, m.tty.text, std.num.min(m.tty.len, 4096).to_u64())
-    m.tty.len = 0
-}
-
-// ---- playing ----
-
-/// The pad bit for a key, by scancode.
-priv fn key(c: u32) -> u32 {
-    match c {
-        42 => 0x0001
-        40 => 0x0008
-        82 => 0x0010
-        79 => 0x0020
-        81 => 0x0040
-        80 => 0x0080
-        30 => 0x0100
-        31 => 0x0200
-        20 => 0x0400
-        26 => 0x0800
-        22 => 0x1000
-        27 => 0x2000
-        29 => 0x4000
-        4 => 0x8000
-        _ => 0
-    }
-}
-
-priv const BUTTONS: [u16; 16] = [0x4000, 0x2000, 0x8000, 0x1000, 1, 0, 8, 2, 4, 0x400, 0x800, 0x10, 0x40, 0x80, 0x20, 0]
-
-@overflow(wrap)
-priv fn play(mut m: Machine) needs { Sdl, Jit } {
-    let _ = Sdl.init(0x2030)
-    let win = Sdl.window(c"Platelet", 0x2FFF_0000, 0x2FFF_0000, 960, 720, 0x20)
-    let ren = Sdl.renderer(win, -1, 0)
-    let _ = Sdl.logical(ren, 640, 480)
-    // VRAM already is a 1555 picture, so it goes to the screen as it is; only film frames need the second texture.
-    let t15 = Sdl.texture(ren, 0x1553_0F02, 1, 640, 512)
-    let t24 = Sdl.texture(ren, 0x1710_1803, 1, 640, 512)
-    // 44100 Hz, 16-bit stereo, 512 samples at a time.
-    let spec: [u8; 32] = [0; 32]
-    spec[0] = 0x44
-    spec[1] = 0xAC
-    spec[4] = 0x10
-    spec[5] = 0x80
-    spec[6] = 2
-    spec[9] = 2
-    let dev = Sdl.audio(0, 0, spec, 0, 0)
-    Sdl.pause(dev, 0)
-    let due: u64 = 0
-    let e: [u8; 64] = [0; 64]
-    let (fast, full, quit) = (false, false, false)
-    while !quit {
-        while Sdl.poll(mut e) != 0 {
-            let kind = word_at(e, 0)
-            let on = kind == 0x300 || kind == 0x651
-            match kind {
-                0x100 => { quit = true }
-                0x300 | 0x301 => {
-                    let c = word_at(e, 16)
-                    if c == 41 { quit = true }
-                    if c == 43 { fast = on }
-                    if c == 68 && on && e[13] == 0 {
-                        full = !full
-                        let _ = Sdl.fullscreen(win, if full { 0x1001 } else { 0 })
-                    }
-                    m.sio.buttons = if on { m.sio.buttons & ~key(c) } else { m.sio.buttons | key(c) }
-                }
-                0x651 | 0x652 => {
-                    let b = BUTTONS[(e[12] & 15).to_u64()].to_u32()
-                    m.sio.buttons = if on { m.sio.buttons & ~b } else { m.sio.buttons | b }
-                }
-                0x650 => {
-                    // Sticks act as the direction pad, triggers as L2 and R2.
-                    let v = (word_at(e, 16) & 0xFFFF).to_i16().to_i32()
-                    let (lo, hi): (u32, u32) = match e[12] {
-                        0 => (0x80, 0x20)
-                        1 => (0x10, 0x40)
-                        4 => (0, 0x100)
-                        5 => (0, 0x200)
-                        _ => (0, 0)
-                    }
-                    m.sio.buttons |= lo | hi
-                    if v < -16000 { m.sio.buttons &= ~lo }
-                    if v > 16000 { m.sio.buttons &= ~hi }
-                }
-                0x653 => { let _ = Sdl.joystick(word_at(e, 8).to_i32()) }
-                _ => {}
-            }
-        }
+priv fn play(mut m: Machine, card: str) needs { Jit, Sdl, Sys, std.sys.Fs, std.sys.Stdio } {
+    let window = Window.open()
+    while !window.closed {
+        window.read_input(mut m.sio)
         m.run_frame()
-        if m.tty.enabled { flush_tty(mut m) }
-        if !fast || m.gpu.frames % 8 == 0 {
-            let (at, w, h) = m.gpu.screen()
-            let _ = Sdl.clear(ren)
-            if !m.gpu.display_off {
-                let tex = if (m.gpu.display_mode & 0x10) != 0 { t24 } else { t15 }
-                let src: [i32; 4] = [0, 0, w.to_i32(), h.to_i32()]
-                let _ = Sdl.update(tex, src, m.gpu.vram[at.to_u64()..524288], 2048)
-                let _ = Sdl.draw(ren, tex, src, 0)
-            }
-            Sdl.present(ren)
-        }
-        if !fast {
-            // A frame lasts as long as its sound. Going 1/64 faster or slower keeps 30 to 60 ms of it waiting;
-            // when that's nearly gone, the next frame comes at once.
-            let _ = Sdl.queue(dev, m.spu.output, m.spu.output_len * 4)
-            let step = m.spu.output_len.to_u64() * Sdl.second() / 44100
-            let wait = Sdl.queued(dev) / 4
-            due += step
-            if wait < 1323 && dev != 0 { due -= if wait < 512 { step } else { step / 64 } }
-            if wait > 2646 { due += step / 64 }
-            let now = Sdl.ticks()
-            if due + step * 4 < now || due > now + step * 4 { due = now }
-            while Sdl.ticks() < due { Sdl.delay(1) }
-        }
+        m.tty.flush()
+        if !window.fast || m.gpu.frames % 8 == 0 { window.show(m.gpu) }
+        if !window.fast { window.play(m.spu) }
         m.spu.output_len = 0
-        if m.sio.card_changed && (m.gpu.frames % 32 == 0 || quit) { save_card(mut m) }
+        if m.gpu.frames % 32 == 0 { m.sio.save_card(card) }
     }
-    if m.sio.card_changed { save_card(mut m) }
-    Sdl.quit()
+    m.sio.save_card(card)
+    window.close()
 }

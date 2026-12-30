@@ -13,7 +13,7 @@ pub struct Spu {
     pub ended: u32
     pub noise: u32
     pub noise_timer: u32
-    /// Finished sound, 44.1 kHz stereo, taken by the front end each frame.
+    /// Finished sound, 44.1 kHz stereo, taken away after each frame.
     pub output: [i16; 8192]
     pub output_len: u32
     /// CD and XA sound on its way here: a ring of 32768 stereo samples.

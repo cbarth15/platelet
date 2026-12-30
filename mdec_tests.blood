@@ -1,0 +1,22 @@
+namespace platelet
+
+test "every value of a video block has a place of its own" {
+    let seen: u64 = 0
+    for i in 0..64u32 { seen |= 1u64 << ZIGZAG[i].to_u64() }
+    assert seen == 0xFFFF_FFFF_FFFF_FFFF
+}
+
+test "a video block with only an average is flat" {
+    // The console's table: its first row is constant, and here the others don't matter.
+    let t: [i16; 64] = [0; 64]
+    for x in 0..8u32 { t[x * 2] = 0x5A82 >> 3 }
+    let a: [i32; 32] = [0; 32]
+    let b: [i32; 64] = [0; 64]
+    a[0] = 800
+    idct(a, mut b, t)
+    for x in 0..8u32 {
+        assert b[x] == b[0]
+        assert b[x + 8] == 0
+    }
+    assert b[0] == (800 * (0x5A82 >> 3) + 0xFFF) >> 13
+}

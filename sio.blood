@@ -3,7 +3,7 @@ namespace platelet
 
 @repr(C)
 pub struct Sio {
-    /// The pad's buttons as bits, 0 for pressed. Set by the front end.
+    /// The pad's buttons as bits, 0 for pressed.
     pub buttons: u32
     pub control: u32
     pub mode: u32
@@ -16,13 +16,18 @@ pub struct Sio {
     pub step: u32
 
     pub card: [u8; 131072]
-    /// The front end has something to save.
+    /// There is something to save.
     pub card_changed: bool
     pub card_command: u32
     pub card_address: u32
     pub card_checksum: u32
     /// 8 until the first write to a new card.
     pub card_flag: u32
+}
+
+/// Press or release `buttons`, the pad's bits for them.
+pub fn Sio.set_buttons(mut sio: Sio, buttons: u32, pressed: bool) {
+    sio.buttons = if pressed { sio.buttons & ~buttons } else { sio.buttons | buttons }
 }
 
 pub fn Sio.status(sio: Sio) -> u32 {

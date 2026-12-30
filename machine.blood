@@ -43,17 +43,31 @@ pub struct Machine {
     pub program: [u8; 2099200]
     pub program_len: u32
     pub tty: Tty
-    pub name: [u8; 1024]
-    pub path: [u8; 1024]
-    pub arg: [u64; 64]
 }
 
-/// Text that programs print, collected for the front end if `enabled`.
+/// Text that programs print, collected during a frame if `enabled`.
 @repr(C)
 pub struct Tty {
     pub enabled: bool
     pub text: [u8; 4096]
     pub len: u32
+}
+
+/// The address of memory for a console, all zeros: far too much for the stack, where a value would have to be made first.
+///
+/// Only a function that C could call can turn an address into a `mut Machine`. That's why each program has one, and calls
+/// it by its C name.
+pub fn Machine.allocate() -> u64 needs { Sys } {
+    let (read_write, private_memory): (i32, i32) = (3, 0x22)
+    Sys.map(0, std.mem.size_of<Machine>(), read_write, private_memory, -1, 0)
+}
+
+/// Print what programs printed since the last time.
+pub fn Tty.flush(mut tty: Tty) needs { std.sys.Stdio } {
+    let text = tty.text[..std.num.min(tty.len, 4096)]
+    // If nobody reads it any more, the game still goes on.
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => { tty.enabled = false } }
+    tty.len = 0
 }
 
 /// Switch on. Only what doesn't start as zero.
@@ -87,7 +101,7 @@ pub fn Machine.schedule(mut m: Machine, slot: u32, delay: u64) {
 }
 
 @overflow(wrap)
-pub fn Machine.run_events(mut m: Machine) needs { Sdl } {
+pub fn Machine.run_events(mut m: Machine) needs { Sys } {
     for i in 0..EVENT_COUNT {
         let t = m.events[i]
         if t <= m.clock {
@@ -102,7 +116,7 @@ pub fn Machine.run_events(mut m: Machine) needs { Sdl } {
 
 /// Apart from the loop above, which would have no registers left.
 @inline(never)
-priv fn fire(mut m: Machine, i: u32, t: u64) needs { Sdl } {
+priv fn fire(mut m: Machine, i: u32, t: u64) needs { Sys } {
     match i {
         0 => end_line(mut m, t)
         1 => {

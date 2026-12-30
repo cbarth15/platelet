@@ -4,8 +4,9 @@ namespace platelet
 @repr(C)
 pub struct CdDrive {
     // The disc.
-    /// Open files, one or one for each track.
-    pub files: [u64; 100]
+    /// Descriptors of open files: one, or one for each track.
+    pub files: [i32; 100]
+    pub file_count: u32
     pub tracks: [Track; 100]
     pub track_count: u32
     /// The end of the last track.
@@ -45,14 +46,14 @@ pub struct CdDrive {
     pub xa_phase: u32
 }
 
-/// A track: its first sector, where its gap begins, and its place in a file.
+/// A track: its first sector, the first one of the gap before it, and where it is in a file.
 @repr(C)
 @derive(Copy)
 pub struct Track {
     pub start: u32
-    pub pre: u32
+    pub gap: u32
     pub file: u32
-    pub off: u32
+    pub offset: u32
 }
 
 priv const NOWHERE: u32 = 0xFFFF_FFFF
@@ -68,7 +69,7 @@ priv fn unbcd(v: u8) -> u32 { (v >> 4).to_u32() * 10 + (v & 15).to_u32() }
 /// The track at a sector: its place in the list.
 priv fn track_at(m: Machine, lba: u32) -> u32 {
     let n: u32 = 0
-    for i in 0..m.cd.track_count { if m.cd.tracks[i].pre <= lba { n = i } }
+    for i in 0..m.cd.track_count { if m.cd.tracks[i].gap <= lba { n = i } }
     n
 }
 
@@ -315,11 +316,11 @@ priv fn sector_time(m: Machine) -> u64 { if (m.cd.mode & 0x80) != 0 { SECTOR_CYC
 
 /// The next sector comes under the lens.
 @overflow(wrap)
-pub fn CdDrive.next_sector(mut m: Machine, t: u64) needs { Sdl } {
+pub fn CdDrive.next_sector(mut m: Machine, t: u64) needs { Sys } {
     if m.cd.track_count == 0 { return }
-    let k = m.cd.tracks[track_at(m, m.cd.position)]
-    let _ = Sdl.seek(m.cd.files[k.file], (k.off + m.cd.position - k.start).to_i64() * 2352, 0)
-    if m.cd.position >= m.cd.leadout || Sdl.read(m.cd.files[k.file], mut m.cd.sector, 1, 2352) != 2352 {
+    let track = m.cd.tracks[track_at(m, m.cd.position)]
+    let offset = (track.offset + m.cd.position - track.start).to_i64() * 2352
+    if m.cd.position >= m.cd.leadout || Sys.read_at(m.cd.files[track.file], mut m.cd.sector, 2352, offset) != 2352 {
         stop(mut m)
         if m.cd.irq_flag == 0 { answer(mut m, 4, [2]) }
         return

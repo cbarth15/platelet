@@ -1,0 +1,58 @@
+/// The command line.
+namespace platelet
+
+pub const HELP: str = """
+platelet: a tiny, fast PlayStation emulator that many games won't run on
+
+  platelet [--bios FILE] [--card FILE] [--intro] [--nojit] [--tty] GAME
+
+GAME is a .cue, .bin or .exe. The BIOS is taken from bios.bin in
+~/.local/share/platelet unless you name another, and the memory card
+is a .mcd file next to the game. --intro plays the BIOS intro.
+
+Arrows, Z cross, X circle, A square, S triangle, Q W 1 2 shoulders,
+Enter start, Backspace select, Tab fast forward, F11 full screen, Esc quit
+
+"""
+
+pub struct Options {
+    pub game: Option<str> = .None
+    pub bios: Option<str> = .None
+    pub card: Option<str> = .None
+    pub intro: bool = false
+    /// Off, the interpreter does everything.
+    pub recompile: bool = true
+    pub tty: bool = false
+}
+
+/// `.None` if there is a word that makes no sense, or nothing to start.
+pub fn Options.parse(args: [str]) -> Option<Options> {
+    let options = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let has_value = i + 1 < args.len()
+        match args[i] {
+            "--intro" => { options.intro = true }
+            "--nojit" => { options.recompile = false }
+            "--tty" => { options.tty = true }
+            "--bios" if has_value => {
+                i += 1
+                options.bios = .Some(args[i].clone())
+            }
+            "--card" if has_value => {
+                i += 1
+                options.card = .Some(args[i].clone())
+            }
+            word => {
+                if word.starts_with("-") { return .None }
+                options.game = .Some(word.clone())
+            }
+        }
+        i += 1
+    }
+    if options.game.is_none() && !options.intro { return .None }
+    .Some(options)
+}
+
+/// The memory card: the one that was named, or a file next to the game.
+pub fn Options.card_path(options: Options) -> str { options.card.clone() ?? "${options.game.clone() ?? ""}.mcd" }

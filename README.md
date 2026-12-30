@@ -1,20 +1,21 @@
 # Platelet
 
-**A simple, fast and impressively small PlayStation emulator, written in [Blood](https://blood-lang.org).**
+**A simple, fast and small PlayStation emulator, written in [Blood](https://blood-lang.org).**
 
-The whole emulator is a single program of **under 70 KB**, recompiler included, and it runs PS1 software at
+The whole emulator is a single program of **under 200 KB**, recompiler included, and it runs PS1 software at
 thousands of frames per second on one CPU core.
 
-> **Speed and size come first here, and game compatibility pays for it.** Platelet leaves out hardware details that
-> cost speed or bytes, so expect many games to glitch, hang or not start at all. That's a deliberate trade, not a
-> list of bugs. So far it has been tested with one retail game, some homebrew and the BIOS menus. If you just want
-> to play your games, use [DuckStation](https://github.com/stenzek/duckstation).
+> **Simple code and speed come first here, and game compatibility pays for it.** Platelet leaves out hardware details
+> that cost speed or a lot of code, so expect many games to glitch, hang or not start at all. That's a deliberate
+> trade, not a list of bugs. So far it has been tested with one retail game, some homebrew and the BIOS menus. If you
+> just want to play your games, use [DuckStation](https://github.com/stenzek/duckstation).
 
 ## The idea
 
-1. **Fast.** When accuracy costs speed, speed wins.
-2. **Small.** Every feature has to earn its bytes.
-3. **Simple.** About 3,800 lines, no plugins, no settings, no menus: one command starts a game.
+1. **Simple.** About 4,000 lines of Blood that are meant to be read, and no plugins, settings or menus: one command
+   starts a game.
+2. **Fast.** When accuracy costs speed, speed wins.
+3. **Small.** Every feature has to earn its bytes.
 4. **Compatible**, as far as the first three allow.
 
 | Speed test | Frames per second | A real PlayStation |
@@ -28,10 +29,11 @@ to fast forward.
 
 ## Build and run
 
-Platelet runs on x86-64 Linux, on processors with AVX2. It needs SDL2, and a PS1 BIOS image that you supply yourself
-(tested with SCPH-5501). Building takes [`blood`](https://blood-lang.org) 0.0.28, `clang` and `lld`.
+Platelet runs on x86-64 Linux, on processors with AVX2. It needs SDL2 (the library is enough, no headers), and a PS1
+BIOS image that you supply yourself (tested with SCPH-5501). Building takes [`blood`](https://blood-lang.org) 0.0.28,
+`clang` and `lld`.
 
-    ./build.sh
+    blood build --opt s --lto full
     mkdir -p ~/.local/share/platelet && cp YOUR-BIOS.bin ~/.local/share/platelet/bios.bin
     ./platelet GAME.cue
 
@@ -58,11 +60,24 @@ There is also support for game controllers, which hasn't been tried with a real 
 
 ## How it's small
 
-- All state is one zeroed block of memory: no heap, no strings.
-- `build.sh` links a static library, so the linker drops the unused parts of Blood's runtime. That took the program
-  from 338 KB to 108 KB, and building for size did the rest. The few loops that lost speed that way are written out
-  as vectors.
-- SDL2 is a shared library and isn't part of the 70 KB.
+- The console is one zeroed block of memory (`machine.blood`), so the system only hands out the parts that a game uses.
+- `--opt s --lto full` builds for size, and leaves out whatever isn't used. A plain `blood build` makes a program
+  that's almost 100 KB larger. The few loops that lost speed that way are written out as vectors.
+- More than half of the program is Blood's runtime, and its code for text and files.
+- SDL2 is a shared library and isn't part of the 200 KB.
+
+## Finding your way
+
+| Files | |
+| --- | --- |
+| `main`, `options`, `loading`, `window` | The program around the console: command line, files, picture, sound and controls |
+| `machine`, `bus` | The console as a whole, its events, and what is at which address |
+| `cpu`, `jit`, `gte` | The processor: interpreter, recompiler, and the coprocessor for 3D |
+| `gpu`, `mdec`, `spu` | Picture, films and sound |
+| `cd`, `sio`, `dma`, `timers` | The other devices |
+| `native`, `package` | All the C functions that Platelet can call |
+
+Each device is a struct in the file that works on it, and `Machine` holds them all.
 
 ## What was given up
 
@@ -79,12 +94,16 @@ differences in the picture.
 
     blood test
 
-checks the plain arithmetic.
+checks the plain arithmetic and the command line.
+
+    blood build platelet.bench.main --opt s --lto full -o platelet-bench
+
+makes a program that runs a game without a window at full speed, for timing and for comparing pictures and sound; see
+`bench/main.blood`.
 
     cd tests && blood run -- ../platelet-bench BIOS TESTS_DIR [FILTER]
 
-compares it with the recordings of a real console in ps1-tests.
-`platelet-bench FRAMES PREFIX PRESSES [options] GAME` runs without a window at full speed; see `bench.blood`.
+uses it to compare Platelet with the recordings of a real console in ps1-tests.
 
 ## License
 

@@ -1,0 +1,6 @@
+namespace platelet
+
+test "disc times count in decimal digits" {
+    for i in 0..100u32 { assert unbcd(bcd(i).to_u32().to_u8()) == i }
+    assert bcd(59) == 0x59
+}

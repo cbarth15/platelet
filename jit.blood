@@ -7,19 +7,10 @@
 /// r15d: cycles left. r12d, r13d: what a branch compares, kept across its delay slot.
 namespace platelet
 
-priv extern service Sys {
-    /// Only x86 processors have SSE2; any other gets the interpreter.
-    fn x86() -> i32 = "SDL_HasSSE2"
-    fn protect(at: u64, n: u64, how: i32) -> i32 = "mprotect"
-    fn map(at: u64, n: u64, how: i32, kind: i32, file: i32, off: i64) -> u64 = "mmap"
-    /// `memmove` of nothing, for the address it returns.
-    fn address(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove"
-}
-
 /// The jump into the machine code written below, and the only use of `std.Unsafe` in Platelet: no compiler can check
-/// code that doesn't exist yet. Each program (main.blood, bench.blood) allows it for the one call that runs the
+/// code that doesn't exist yet. Each program (main.blood, bench/main.blood) allows it for the one call that runs the
 /// console, and not while it reads the command line and opens files.
-priv extern service Jit {
+pub extern service Jit {
     @indirect fn enter(code: u64, mut c: Cpu, @ptr tab: [u32], base: u64, slot: u32) -> u32
 }
 
@@ -108,7 +99,7 @@ priv const START: [u8; 74] = [
 
 @overflow(wrap)
 pub fn Recompiler.start(mut jit: Recompiler) needs { Sys } {
-    if Sys.x86() == 0 { return }
+    if Sys.is_x86() == 0 { return }
     jit.base = Sys.address(mut jit.code, 0, 0)
     jit.enabled = Sys.protect(jit.base, CODE_SIZE, 7) == 0
     jit.put(START)

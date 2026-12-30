@@ -1,0 +1,128 @@
+/// The test tool, a program of its own: runs without a window as fast as it can, and saves what came out.
+///
+///   platelet-bench FRAMES PREFIX PRESSES [platelet's own options] GAME
+///
+/// writes PREFIX.ppm (the last picture), PREFIX.vram and PREFIX.wav; "-" writes nothing. PRESSES holds buttons
+/// for 6 frames each, such as 300:4000,420:8 (frame:hex bits), or "-".
+namespace platelet.bench
+
+/// See main.blood.
+priv extern service Console { fn run(machine: u64) -> u8 = "platelet_bench_run" }
+
+pub fn main() -> u8 {
+    provide { platelet.Sys, Console } { Console.run(platelet.Machine.allocate()) }
+}
+
+@export("platelet_bench_run")
+pub fn run_console(mut m: platelet.Machine) -> u8 {
+    provide { platelet.Sdl, platelet.Sys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        // Unsafe only for the recompiler: see `platelet.Jit`.
+        try { provide { std.Unsafe, platelet.Jit } { bench(mut m, std.os.args())? } } catch {
+            platelet.Error { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("Can't write $path")
+                return 1
+            }
+            std.Malformed { .. } | std.Overflow => {
+                std.sys.Stdio.eprintln("usage: platelet-bench FRAMES PREFIX PRESSES [platelet's own options] GAME")
+                return 2
+            }
+        }
+        0
+    }
+}
+
+/// Buttons to hold from a frame on.
+@derive(Copy)
+priv struct Press {
+    frame: u32
+    buttons: u32
+}
+
+priv fn parse_presses(text: str) -> Vec<Press> fails { std.Malformed, std.Overflow } {
+    let presses: Vec<Press> = []
+    if text == "-" { return presses }
+    for part in text.split(",") {
+        let pair = part.split(":")
+        if pair.len() != 2 { fail std.Malformed { at: 0 } }
+        presses.push(Press { frame: std.num.parse_u32(pair[0])?, buttons: std.num.parse_u64_radix(pair[1], 16)?.to_u32() })
+    }
+    presses
+}
+
+priv fn bench(mut m: platelet.Machine, args: [str])
+    needs { platelet.Jit, platelet.Sdl, platelet.Sys, std.sys.Fs, std.sys.Stdio }
+    fails { platelet.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    if args.len() < 4 { fail std.Malformed { at: 0 } }
+    let frames = std.num.parse_u64(args[0])?
+    let prefix = args[1]
+    let presses = parse_presses(args[2])?
+    let .Some(options) = platelet.Options.parse(args[3..]) else { fail std.Malformed { at: 0 } }
+    m.load(options)?
+
+    let sound = wav_header()
+    let start = std.perf.now_ns()
+    for _ in 0..frames {
+        m.sio.buttons = 0xFFFF
+        for p in presses {
+            if m.gpu.frames >= p.frame && m.gpu.frames < p.frame + 6 { m.sio.set_buttons(p.buttons, true) }
+        }
+        m.run_frame()
+        m.tty.flush()
+        if prefix != "-" { for sample in m.spu.output[..m.spu.output_len * 2] { sound.push_u16_le(sample.to_u16()) } }
+        m.spu.output_len = 0
+    }
+    let microseconds = std.num.max((std.perf.now_ns() - start) / 1000, 1)
+    std.sys.Stdio.eprintln("$frames frames in ${microseconds / 1000} ms, ${frames * 1_000_000 / microseconds} fps")
+
+    if prefix != "-" {
+        std.sys.Fs.write_atomic("$prefix.wav", sound)?
+        std.sys.Fs.write_atomic("$prefix.ppm", ppm(m.gpu))?
+        let vram = std.bytes.Bytes.with_capacity(1 << 20)
+        for pixel in m.gpu.vram[..524288] { vram.push_u16_le(pixel) }
+        std.sys.Fs.write_atomic("$prefix.vram", vram)?
+    }
+}
+
+/// The start of a sound file: 16-bit stereo at 44.1 kHz. It has the longest possible length, since the real one isn't known
+/// yet; players stop at the end of the file.
+priv fn wav_header() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(0x7FFF_FFFF)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(44_100)
+    out.push_u32_le(44_100 * 4)
+    out.push_u16_le(4)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(0x7FFF_FF00)
+    out
+}
+
+/// The picture on screen, as 8-bit RGB.
+priv fn ppm(gpu: platelet.Gpu) -> std.bytes.Bytes {
+    let screen = gpu.screen()
+    let out = std.bytes.Bytes.new()
+    out.push_str("P6\n${screen.width} ${screen.height}\n255\n")
+    let deep = (gpu.display_mode & 0x10) != 0
+    for y in 0..screen.height {
+        for x in 0..screen.width {
+            for k in 0..3u32 {
+                out.push_byte(if gpu.display_off { 0 } else if deep {
+                    let at = screen.start * 2 + y * 2048 + x * 3 + k
+                    (gpu.vram[(at >> 1) & 0x7_FFFF] >> ((at & 1) * 8).to_u16()).to_u8()
+                } else {
+                    (((gpu.vram[(screen.start + y * 1024 + x) & 0x7_FFFF].to_u32() >> (k * 5)) & 31) << 3).to_u8()
+                })
+            }
+        }
+    }
+    out
+}

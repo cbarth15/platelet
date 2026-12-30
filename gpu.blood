@@ -625,10 +625,17 @@ priv fn Gpu.draw_line(mut gpu: Gpu, a: u32, b: u32, semi: bool) {
     }
 }
 
-/// The part of VRAM on screen: first halfword, width and height.
+/// The part of VRAM on screen. `start` is its first halfword.
+@derive(Copy)
+pub struct Screen {
+    pub start: u32
+    pub width: u32
+    pub height: u32
+}
+
 @overflow(wrap)
-pub fn Gpu.screen(gpu: Gpu) -> (u32, u32, u32) {
-    let w: u32 = if (gpu.display_mode & 0x40) != 0 { 368 } else {
+pub fn Gpu.screen(gpu: Gpu) -> Screen {
+    let width: u32 = if (gpu.display_mode & 0x40) != 0 { 368 } else {
         match gpu.display_mode & 3 {
             0 => 256
             1 => 320
@@ -636,8 +643,8 @@ pub fn Gpu.screen(gpu: Gpu) -> (u32, u32, u32) {
             _ => 640
         }
     }
-    let h = std.num.clamp(((gpu.display_lines >> 10) & 1023).to_i32() - (gpu.display_lines & 1023).to_i32(), 16, 256).to_u32()
-    if (gpu.display_mode & 0x24) == 0x24 { h *= 2 }
+    let height = std.num.clamp(((gpu.display_lines >> 10) & 1023).to_i32() - (gpu.display_lines & 1023).to_i32(), 16, 256).to_u32()
+    if (gpu.display_mode & 0x24) == 0x24 { height *= 2 }
     let y = (gpu.display_start >> 10) & 511
-    (gpu.display_start & 0x7_FFFF, w, std.num.min(h, 512 - y))
+    Screen { start: gpu.display_start & 0x7_FFFF, width, height: std.num.min(height, 512 - y) }
 }

@@ -1,0 +1,56 @@
+/// The C functions that Platelet calls: SDL2, and a few of the system's own. What SDL2 hands out is a plain number here,
+/// since it only ever goes back to SDL2.
+namespace platelet
+
+pub extern service Sdl {
+    fn init(flags: u32) -> i32 = "SDL_Init"
+    fn quit() -> () = "SDL_Quit"
+    fn delay(milliseconds: u32) -> () = "SDL_Delay"
+    fn ticks() -> u64 = "SDL_GetPerformanceCounter"
+    fn ticks_per_second() -> u64 = "SDL_GetPerformanceFrequency"
+    fn show_message(flags: u32, title: std.ffi.CStr, @ptr text: [u8], window: u64) -> i32 = "SDL_ShowSimpleMessageBox"
+    fn data_folder(company: std.ffi.CStr, program: std.ffi.CStr) -> Option<std.ffi.CStr> = "SDL_GetPrefPath"
+
+    fn create_window(title: std.ffi.CStr, x: i32, y: i32, width: i32, height: i32, flags: u32) -> u64 = "SDL_CreateWindow"
+    fn set_full_screen(window: u64, flags: u32) -> i32 = "SDL_SetWindowFullscreen"
+    fn create_renderer(window: u64, driver: i32, flags: u32) -> u64 = "SDL_CreateRenderer"
+    fn set_logical_size(renderer: u64, width: i32, height: i32) -> i32 = "SDL_RenderSetLogicalSize"
+    fn create_texture(renderer: u64, format: u32, access: i32, width: i32, height: i32) -> u64 = "SDL_CreateTexture"
+    fn update_texture(texture: u64, @ptr part: [i32], @ptr pixels: [u16], pitch: i32) -> i32 = "SDL_UpdateTexture"
+    fn clear(renderer: u64) -> i32 = "SDL_RenderClear"
+    fn copy_texture(renderer: u64, texture: u64, @ptr from: [i32], to: u64) -> i32 = "SDL_RenderCopy"
+    fn present(renderer: u64) -> () = "SDL_RenderPresent"
+
+    fn open_audio(device: u64, capture: i32, want: AudioSpec, got: u64, changes: i32) -> u32 = "SDL_OpenAudioDevice"
+    fn pause_audio(device: u32, paused: i32) -> () = "SDL_PauseAudioDevice"
+    fn queue_audio(device: u32, @ptr samples: [i16], bytes: u32) -> i32 = "SDL_QueueAudio"
+    fn queued_audio(device: u32) -> u32 = "SDL_GetQueuedAudioSize"
+
+    fn poll_event(@ptr mut event: [u8]) -> i32 = "SDL_PollEvent"
+    fn open_controller(index: i32) -> u64 = "SDL_GameControllerOpen"
+}
+
+/// `SDL_AudioSpec`: 16-bit stereo at 44.1 kHz, unless told otherwise.
+@repr(C)
+@derive(Copy)
+pub struct AudioSpec {
+    pub rate: i32 = 44_100
+    pub format: u16 = 0x8010
+    pub channels: u8 = 2
+    pub silence: u8 = 0
+    pub samples: u16 = 512
+    pub padding: u16 = 0
+    pub size: u32 = 0
+    pub callback: u64 = 0
+    pub context: u64 = 0
+}
+
+pub extern service Sys {
+    fn map(at: u64, size: u64, access: i32, flags: i32, file: i32, offset: i64) -> u64 = "mmap"
+    fn protect(at: u64, size: u64, access: i32) -> i32 = "mprotect"
+    /// `memmove` of nothing, for the address it returns.
+    fn address(@ptr mut of: [u8], from: u64, size: u64) -> u64 = "memmove"
+    fn read_at(file: i32, @ptr mut to: [u8], size: u64, offset: i64) -> i64 = "pread"
+    /// Only x86 processors have SSE2; any other gets the interpreter.
+    fn is_x86() -> i32 = "SDL_HasSSE2"
+}

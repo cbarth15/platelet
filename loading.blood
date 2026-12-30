@@ -1,0 +1,108 @@
+/// From files into the console: the BIOS, a game, and the memory card.
+namespace platelet
+
+/// Why Platelet can't start, for the user to read.
+pub struct Error { pub message: str }
+
+/// Switch the console on with everything that the command line names.
+pub fn Machine.load(mut m: Machine, options: Options) needs { Sdl, Sys, std.sys.Fs } fails { Error } {
+    m.reset()
+    m.tty.enabled = options.tty
+    m.load_bios(options.bios.clone() ?? default_bios())?
+    if options.game is .Some(game) {
+        m.load_game(game)?
+        if !options.intro { m.bios[0x6000] = TRAP_SHELL }
+    }
+    m.sio.format_card()
+    // Without a file, the card is a new one.
+    let saved = std.sys.Fs.read(options.card_path()) ?? []
+    let _ = m.sio.card.copy_from(saved)
+    if options.recompile { m.jit.start() }
+}
+
+/// bios.bin in the folder for the user's data, such as ~/.local/share/platelet.
+priv fn default_bios() -> str needs { Sdl } {
+    let .Some(folder) = Sdl.data_folder(c"", c"platelet") else { return "bios.bin" }
+    std.path.join(folder.to_str() ?? "", "bios.bin")
+}
+
+priv fn Machine.load_bios(mut m: Machine, path: str) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read(path) ?? []
+    if bytes.len() < 524288 {
+        fail Error { message: "No BIOS. Put one at ~/.local/share/platelet/bios.bin, or name it with --bios." }
+    }
+    for i in 0..131072u64 { m.bios[i] = word_at(bytes, i * 4) }
+}
+
+priv fn Machine.load_game(mut m: Machine, path: str) needs { std.sys.Fs } fails { Error } {
+    match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
+        "cue" => m.cd.load_cue(path) catch { _ => fail Error { message: "Can't read this cue sheet, or a file it names: $path" } }
+        "exe" => {
+            let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error { message: "Can't open the game: $path" } }
+            m.program_len = m.program.copy_from(bytes).to_u32()
+        }
+        _ => {
+            m.cd.open_file(path) catch { _ => fail Error { message: "Can't open the game: $path" } }
+            m.cd.track_count = 1
+        }
+    }
+}
+
+/// Add an image file to the end of the disc.
+priv fn CdDrive.open_file(mut cd: CdDrive, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Overflow } {
+    if cd.file_count == cd.files.len() { fail std.Overflow {} }
+    let file = std.sys.Fs.open(path, .Read)?
+    let stat = try std.sys.Fs.stat_fd(file)
+    // It stays open for as long as the program runs.
+    cd.files[cd.file_count] = std.os.into_raw(move file)
+    cd.leadout += (stat?.len / 2352).to_u32()
+    cd.file_count += 1
+}
+
+/// Read a cue sheet: one file for all tracks, or one for each.
+priv fn CdDrive.load_cue(mut cd: CdDrive, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let folder = std.path.parent(path) ?? ""
+    let sheet = std.sys.Fs.read_text(path)?
+    // Where the current file begins on the disc, and where the gap before the next track does.
+    let base: u32 = 0
+    let gap: Option<u32> = .None
+    for line in sheet.lines() {
+        let words = line.split_whitespace()
+        if words.len() < 2 { continue }
+        match words[0] {
+            "FILE" => {
+                let quoted = line.split("\"")
+                base = cd.leadout
+                if quoted.len() < 2 { fail std.Malformed { at: 0 } }
+                cd.open_file(std.path.join(folder, quoted[1]))?
+            }
+            "TRACK" => { gap = .None }
+            "INDEX" if words.len() > 2 => {
+                let offset = parse_time(words[2])?
+                if words[1] == "00" { gap = .Some(base + offset) }
+                if words[1] == "01" {
+                    if cd.file_count == 0 || cd.track_count == 100 { fail std.Overflow {} }
+                    let start = base + offset
+                    cd.tracks[cd.track_count] = Track { start, gap: gap ?? start, file: cd.file_count - 1, offset }
+                    cd.track_count += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    if cd.track_count == 0 { fail std.Malformed { at: 0 } }
+}
+
+/// The sectors in "minutes:seconds:frames".
+priv fn parse_time(text: str) -> u32 fails { std.Malformed, std.Overflow } {
+    let parts = text.split(":")
+    if parts.len() != 3 { fail std.Malformed { at: 0 } }
+    (std.num.parse_u32(parts[0])? * 60 + std.num.parse_u32(parts[1])?) * 75 + std.num.parse_u32(parts[2])?
+}
+
+/// Save the memory card if something changed. If that fails, it's tried again the next time.
+pub fn Sio.save_card(mut sio: Sio, path: str) needs { std.sys.Fs } {
+    if !sio.card_changed { return }
+    std.sys.Fs.write(path, sio.card.to_vec()) catch { std.sys.IoError { .. } => return }
+    sio.card_changed = false
+}

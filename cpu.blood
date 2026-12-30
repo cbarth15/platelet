@@ -70,7 +70,7 @@ priv fn exception(mut m: Machine, code: u32, pc: u32, next: u32) {
 
 /// Run until the start of the next vertical blank.
 @overflow(wrap)
-pub fn Machine.run_frame(mut m: Machine) needs { Jit, Sdl } {
+pub fn Machine.run_frame(mut m: Machine) needs { Jit, Sys } {
     m.frame_done = false
     while !m.frame_done {
         while m.clock < m.next_event { if m.jit.enabled && recompilable(m, m.cpu.pc, m.cpu.next_pc) { m.run_recompiled() } else { m.interpret() } }
@@ -84,7 +84,7 @@ pub fn Machine.run_frame(mut m: Machine) needs { Jit, Sdl } {
     }
 }
 
-/// Opcode 63 doesn't exist on the console. The front end plants it where the BIOS starts its shell, so that a
+/// Opcode 63 doesn't exist on the console. `Machine.load` plants it where the BIOS starts its shell, so that a
 /// disc or program starts right away, and on the kernel's call tables to catch printed text.
 @overflow(wrap)
 @inline(never)

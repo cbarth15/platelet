@@ -1,0 +1,2 @@
+/* The library itself is enough: distributions put the link that a linker looks for in a separate package. */
+INPUT(-l:libSDL2-2.0.so.0)

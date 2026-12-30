@@ -1,0 +1,17 @@
+namespace platelet
+
+test "options come in any order around the game" {
+    let .Some(options) = Options.parse(["--nojit", "game.cue", "--bios", "my.bin"]) else { fail std.NotFound {} }
+    assert options.game == .Some("game.cue")
+    assert options.bios == .Some("my.bin")
+    assert !options.recompile
+    assert options.card_path() == "game.cue.mcd"
+}
+
+test "a command line that starts nothing is refused" {
+    assert Options.parse([]).is_none()
+    assert Options.parse(["--tty"]).is_none()
+    assert Options.parse(["game.cue", "--fast"]).is_none()
+    assert Options.parse(["game.cue", "--card"]).is_none()
+    assert Options.parse(["--intro"]).is_some()
+}
