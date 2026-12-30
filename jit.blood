@@ -174,24 +174,36 @@ priv fn Recompiler.put_bytes(mut jit: Recompiler, v: u32, n: u32) {
 
 priv fn Recompiler.put(mut jit: Recompiler, b: [u8]) { for x in b { jit.put_bytes(x.to_u32(), 1) } }
 
+/// An opcode of one byte, or of two in the order they go to memory.
+priv fn Recompiler.opcode(mut jit: Recompiler, op: u32) { jit.put_bytes(op, if op > 0xFF { 2 } else { 1 }) }
+
+/// Opcode with a 32-bit constant.
+priv fn Recompiler.op_constant(mut jit: Recompiler, op: u32, v: u32) {
+    jit.opcode(op)
+    jit.put_bytes(v, 4)
+}
+
 /// Opcode with a register and [rbx + d].
 @overflow(wrap)
 @inline(never)
 priv fn Recompiler.op_register(mut jit: Recompiler, op: u32, reg: u32, d: u32) {
     if reg > 7 { jit.put_bytes(0x44, 1) }
-    jit.put_bytes(op, if op > 0xFF { 2 } else { 1 })
-    if d + 128 < 256 { jit.put_bytes(0x43 | ((reg & 7) << 3) | (d << 8), 2) } else {
-        jit.put_bytes(0x83 | ((reg & 7) << 3), 1)
-        jit.put_bytes(d, 4)
-    }
+    jit.opcode(op)
+    let operands = 3 | ((reg & 7) << 3)
+    if d + 128 < 256 { jit.put_bytes(0x40 | operands | (d << 8), 2) } else { jit.op_constant(0x80 | operands, d) }
+}
+
+/// Store a constant at [rbx + d].
+priv fn Recompiler.store_constant(mut jit: Recompiler, d: u32, v: u32) {
+    jit.op_register(0xC7, 0, d)
+    jit.put_bytes(v, 4)
 }
 
 /// Opcode with a register and [rbx + index + d]; index is eax or edx.
 @overflow(wrap)
 priv fn Recompiler.op_indexed(mut jit: Recompiler, op: u32, reg: u32, index: u32, d: u32) {
-    jit.put_bytes(op, if op > 0xFF { 2 } else { 1 })
-    jit.put_bytes(0x384 | (reg << 3) | (index << 11), 2)
-    jit.put_bytes(d, 4)
+    jit.opcode(op)
+    jit.op_constant(0x384 | (reg << 3) | (index << 11), d)
 }
 
 /// Offset of a PlayStation register.
@@ -210,10 +222,7 @@ priv fn Recompiler.load_register(mut jit: Recompiler, x: u32, g: u32) {
         if jit.eax == g { return }
         jit.eax = g
     }
-    if jit.is_known(g) && x < 8 {
-        jit.put_bytes(0xB8 | x, 1)
-        jit.put_bytes(jit.values[g & 31], 4)
-    } else { jit.op_register(0x8B, x, register_offset(g)) }
+    if jit.is_known(g) && x < 8 { jit.op_constant(0xB8 | x, jit.values[g & 31]) } else { jit.op_register(0x8B, x, register_offset(g)) }
 }
 
 /// eax is the new value of a PlayStation register.
@@ -231,8 +240,7 @@ priv fn Recompiler.store_eax(mut jit: Recompiler, g: u32) {
 @overflow(wrap)
 priv fn Recompiler.store_known(mut jit: Recompiler, g: u32, v: u32) {
     if g == 0 { return }
-    jit.op_register(0xC7, 0, register_offset(g))
-    jit.put_bytes(v, 4)
+    jit.store_constant(register_offset(g), v)
     if jit.eax == g { jit.eax = NO_REGISTER }
     jit.known |= 1u32 << g
     jit.values[g & 31] = v
@@ -240,15 +248,12 @@ priv fn Recompiler.store_known(mut jit: Recompiler, g: u32, v: u32) {
 
 /// eax op= immediate: 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp.
 @overflow(wrap)
-priv fn Recompiler.op_eax(mut jit: Recompiler, op: u32, v: u32) {
-    jit.put_bytes(0x05 | (op << 3), 1)
-    jit.put_bytes(v, 4)
-}
+priv fn Recompiler.op_eax(mut jit: Recompiler, op: u32, v: u32) { jit.op_constant(0x05 | (op << 3), v) }
 
 /// Jump (`op` 0xE9) or branch (0x0F8x, bytes swapped) to an offset in the code; returns where the distance is.
 @overflow(wrap)
 priv fn Recompiler.jump_to(mut jit: Recompiler, op: u32, to: u64) -> u64 {
-    jit.put_bytes(op, if op > 0xFF { 2 } else { 1 })
+    jit.opcode(op)
     jit.put_bytes((to - jit.cursor - 4).to_u32(), 4)
     jit.cursor - 4
 }
@@ -262,18 +267,13 @@ priv fn Recompiler.land(mut jit: Recompiler, at: u64) {
     jit.cursor = here
 }
 
-priv fn Recompiler.set_pc(mut jit: Recompiler, pc: u32) {
-    jit.op_register(0xC7, 0, PC_AT)
-    jit.put_bytes(pc, 4)
-}
-
 /// Take the time of `n` instructions.
 @overflow(wrap)
 priv fn Recompiler.spend(mut jit: Recompiler, n: u32) { jit.put_bytes(0xEF_8341 | (n << 25), 4) }
 
 /// Leave the block and let the interpreter do the instruction at `pc`.
 priv fn Recompiler.leave(mut jit: Recompiler, pc: u32, n: u32) {
-    jit.set_pc(pc)
+    jit.store_constant(PC_AT, pc)
     jit.spend(n)
     let _ = jit.jump_to(0xE9, EXIT_STEP)
 }
@@ -281,11 +281,10 @@ priv fn Recompiler.leave(mut jit: Recompiler, pc: u32, n: u32) {
 /// Continue at a fixed address after `n` instructions.
 @overflow(wrap)
 priv fn Recompiler.finish(mut jit: Recompiler, to: u32, n: u32) {
-    jit.set_pc(to)
+    jit.store_constant(PC_AT, to)
     jit.spend(n)
     jit.jump_to(0x8E0F, EXIT_TIME)
-    jit.put_bytes(0x858B, 2)
-    jit.put_bytes(code_offset(to), 4)
+    jit.op_constant(0x858B, code_offset(to))
     jit.put([0x4C, 0x01, 0xF0, 0xFF, 0xE0])
 }
 
@@ -324,8 +323,7 @@ priv fn Recompiler.access_memory(mut jit: Recompiler, op: u32, x: u32, code: u32
     jit.load_register(0, rs)
     jit.eax = NO_REGISTER
     if imm != 0 { jit.op_eax(0, imm) }
-    jit.put_bytes(0xA9, 1)
-    jit.put_bytes(0x1F80_0000, 4)
+    jit.op_constant(0xA9, 0x1F80_0000)
     let at = jit.jump_to(0x850F, 0)
     jit.op_eax(4, 0x1F_FFFF)
     jit.op_indexed(code, x, 0, RAM_AT)
@@ -519,11 +517,9 @@ priv fn translate_branch(mut m: Machine, op: u32, pc: u32, n: u32, from: u32) {
     }
     if pc - to < 128 && m.cpu.busy_loops[(pc >> 2) & 63] != pc {
         // Perhaps a waiting loop: have it looked at.
-        m.jit.op_register(0xC7, 0, LOOP_BRANCH_AT)
-        m.jit.put_bytes(pc, 4)
-        m.jit.op_register(0xC7, 0, LOOP_BLOCK_AT)
-        m.jit.put_bytes(from, 4)
-        m.jit.set_pc(to)
+        m.jit.store_constant(LOOP_BRANCH_AT, pc)
+        m.jit.store_constant(LOOP_BLOCK_AT, from)
+        m.jit.store_constant(PC_AT, to)
         m.jit.spend(all)
         let _ = m.jit.jump_to(0xE9, EXIT_LOOP)
     } else { m.jit.finish(to, all) }
