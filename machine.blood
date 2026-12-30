@@ -3,240 +3,105 @@
 namespace platelet
 
 pub const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
-pub const EV_LINE: u32 = 0
-pub const EV_TMR: u32 = 1
-pub const EV_CMD: u32 = 2
-pub const EV_SND: u32 = 3
-pub const EV_READ: u32 = 4
-pub const EV_SIO: u32 = 5
+pub const EVENT_LINE: u32 = 0
+pub const EVENT_TIMER: u32 = 1
+pub const EVENT_CD_COMMAND: u32 = 2
+pub const EVENT_CD_ANSWER: u32 = 3
+pub const EVENT_CD_SECTOR: u32 = 4
+pub const EVENT_SIO: u32 = 5
 /// Seven slots, one for each DMA channel's end.
-pub const EV_DMA: u32 = 6
-pub const EVS: u32 = 13
+pub const EVENT_DMA: u32 = 6
+pub const EVENT_COUNT: u32 = 13
 
-/// What recompiled code touches, in C layout: jit.blood knows these offsets.
+/// The whole console. It lives in one block of zeroed memory, so an array costs nothing until it's used.
 @repr(C)
-pub struct Core {
-    pub r: [u32; 32], pub hi: u32, pub lo: u32, pub pc: u32,
-    /// Cycles left until the next event; then notes from a waiting loop: its branch and its block.
-    pub left: i32, pub at: u32, pub block: u32,
-    /// GTE data and control registers.
-    pub gd: [u32; 32], pub gc: [u32; 32],
-    pub scr: [u32; 256], pub ram: [u32; 524288]
+pub struct Machine {
+    /// First, because its machine code has to start on a page.
+    pub jit: Recompiler
+    pub cpu: Cpu
+    pub bios: [u32; 131072]
+    pub gpu: Gpu
+    pub spu: Spu
+    pub cd: CdDrive
+    pub mdec: Mdec
+    pub sio: Sio
+    pub timers: [Timer; 3]
+    pub dma: Dma
+
+    /// CPU cycles since the console was switched on, and when the next event is due.
+    pub clock: u64
+    pub next_event: u64
+    /// When each event is due, by its `EVENT_` number.
+    pub events: [u64; 16]
+    pub irq_status: u32
+    pub irq_mask: u32
+    /// The vertical blank has begun.
+    pub frame_done: bool
+
+    /// A PS-X EXE that waits until the BIOS has started.
+    pub program: [u8; 2099200]
+    pub program_len: u32
+    pub tty: Tty
+    pub name: [u8; 1024]
+    pub path: [u8; 1024]
+    pub arg: [u64; 64]
 }
 
-/// All of it lives in one block of zeroed memory, so an array costs nothing until it's used.
+/// One of the three timers.
 @repr(C)
-pub struct M {
-    /// Recompiled code; first, because it has to start on a page.
-    pub code: [u8; 4194304],
-    pub c: Core,
-    pub bios: [u32; 131072],
-    /// Video memory, and room for a vector that starts at its last pixel.
-    pub vram: [u16; 524304],
-    /// Texels of the current row.
-    pub tx: [u16; 1040],
-    pub sram: [u8; 524288],
-    pub card: [u8; 131072],
-    // CPU
-    pub npc: u32,
-    pub sr: u32,
-    pub cause: u32,
-    pub epc: u32,
-    /// Short backward branches known to do real work, by address.
-    pub busy: [u32; 64],
-    // recompiler
-    pub jit: bool,
-    pub entry: u64,
-    /// The ends of the hot and the cold code.
-    pub cn: u64,
-    pub cc: u64,
-    /// For each word of RAM, the offset of the code that starts there; then the same for ROM.
-    pub tab: [u32; 655360],
-    pub blk: [Block; 16384],
-    pub blkn: u32,
-    pub cold: [Cold; 64],
-    pub coldn: u32,
-    pub page: [bool; 512],
-    pub acc: u32,
-    pub known: u32,
-    pub kv: [u32; 32],
-    // time, in CPU cycles
-    pub cyc: u64,
-    pub next: u64,
-    pub ev: [u64; 16],
-    pub done: bool,
-    pub istat: u32,
-    pub imask: u32,
-    // timers
-    pub tcnt: [u32; 3],
-    pub tmode: [u32; 3],
-    pub ttgt: [u32; 3],
-    pub tat: [u64; 3],
-    pub tshot: [bool; 3],
-    // DMA
-    pub dma: [u32; 32],
-    pub mpend: bool,
-    // GPU
-    pub gb: [u32; 16],
-    pub gn: u32,
-    pub gneed: u32,
-    pub gst: u32,
-    pub tpage: u32,
-    pub twin: u32,
-    pub cx0: i32,
-    pub cy0: i32,
-    pub cx1: i32,
-    pub cy1: i32,
-    pub carea: [u32; 3],
-    pub ox: i32,
-    pub oy: i32,
-    pub mset: u32,
-    pub mchk: bool,
-    pub vx: [i32; 4],
-    pub vy: [i32; 4],
-    pub vc: [u32; 4],
-    pub vt: [u32; 4],
-    pub xx: u32,
-    pub xy: u32,
-    pub xw: u32,
-    pub xh: u32,
-    pub xi: u32,
-    pub xj: u32,
-    pub rx: u32,
-    pub ry: u32,
-    pub rw: u32,
-    pub rh: u32,
-    pub ri: u32,
-    pub rj: u32,
-    pub gread: u32,
-    pub dstart: u32,
-    pub dh: u32,
-    pub dv: u32,
-    pub dmode: u32,
-    pub doff: bool,
-    pub ddir: u32,
-    pub line: u32,
-    pub field: u32,
-    pub frames: u32,
-    // SPU
-    pub sreg: [u16; 512],
-    pub sat: u64,
-    pub staddr: u32,
-    pub sendx: u32,
-    pub va: [u32; 24],
-    pub vrep: [u32; 24],
-    pub vpos: [u32; 24],
-    pub venv: [i32; 24],
-    pub vph: [u32; 24],
-    pub vcnt: [u32; 24],
-    pub vbuf: [i16; 768],
-    pub noise: u32,
-    pub noisec: u32,
-    /// Finished sound, 44.1 kHz stereo, taken by the front end each frame.
-    pub out: [i16; 8192],
-    pub outn: u32,
-    /// CD and XA sound on its way to the SPU.
-    pub cda: [i16; 65536],
-    pub cdr: u32,
-    pub cdw: u32,
-    // CD drive
-    pub cidx: u32,
-    pub cpar: [u8; 16],
-    pub cpn: u32,
-    pub cres: [u8; 16],
-    pub crn: u32,
-    pub crp: u32,
-    pub cien: u32,
-    pub cifl: u32,
-    pub ccmd: u32,
-    pub csnd: u32,
-    pub cstat: u32,
-    pub cmode: u32,
-    pub cfile: u32,
-    pub cchan: u32,
-    pub cset: u32,
-    pub clba: u32,
-    pub cmute: bool,
-    pub csec: [u8; 2352],
-    pub cdp: u32,
-    pub cde: u32,
-    pub xah: [i32; 4],
-    pub xaph: u32,
-    /// Open files, the tracks on the disc, and the sector just read.
-    pub file: [u64; 100],
-    pub trk: [Track; 100],
-    pub trkn: u32,
-    pub leadout: u32,
-    pub sec: [u8; 2352],
-    // MDEC
-    pub mcmd: u32,
-    pub mrem: u32,
-    pub mqt: [u8; 128],
-    pub mst: [i16; 64],
-    pub min: [u16; 131072],
-    pub minn: u32,
-    pub mout: [u32; 262148],
-    pub moutn: u32,
-    pub mop: u32,
-    // controller and memory card port
-    pub pad: u32,
-    pub jctl: u32,
-    pub jmode: u32,
-    pub jbaud: u32,
-    pub jrx: u32,
-    pub jhas: bool,
-    pub jirq: bool,
-    pub jdev: u32,
-    pub jn: u32,
-    pub jcmd: u32,
-    pub jadr: u32,
-    pub jchk: u32,
-    pub jflag: u32,
-    pub dirty: bool,
-    // front end
-    pub exe: [u8; 2099200],
-    pub exen: u32,
-    pub ttyb: [u8; 4096],
-    pub ttyn: u32,
-    pub name: [u8; 1024],
-    pub path: [u8; 1024],
-    pub arg: [u64; 64],
-    pub tty: bool,
+@derive(Copy)
+pub struct Timer {
+    pub count: u32
+    pub mode: u32
+    pub target: u32
+    /// `count` is right for this time.
+    pub synced_at: u64
+    /// A one-shot timer has had its interrupt.
+    pub fired: bool
 }
 
-/// A track: its first sector, where its gap begins, and its place in a file.
-@repr(C) @derive(Copy)
-pub struct Track { pub start: u32, pub pre: u32, pub file: u32, pub off: u32 }
+/// Direct memory access: four registers for each of the seven channels, then control and interrupts.
+@repr(C)
+pub struct Dma { pub registers: [u32; 32] }
+
+/// Text that programs print, collected for the front end if `enabled`.
+@repr(C)
+pub struct Tty {
+    pub enabled: bool
+    pub text: [u8; 4096]
+    pub len: u32
+}
 
 /// Switch on. Only what doesn't start as zero.
-pub fn reset(mut m: M) {
-    m.c.pc = 0xBFC0_0000
-    m.npc = 0xBFC0_0004
-    m.sr = 0x40_0000
-    for i in 0..16u32 { m.ev[i] = NEVER }
-    m.ev[EV_LINE] = 2153
-    m.doff = true
-    m.dv = 0x4_0010
-    m.noise = 1
-    m.pad = 0xFFFF
-    m.jrx = 0xFF
-    m.jflag = 8
+pub fn Machine.reset(mut m: Machine) {
+    m.cpu.pc = 0xBFC0_0000
+    m.cpu.next_pc = 0xBFC0_0004
+    m.cpu.status = 0x40_0000
+    for i in 0..16u32 { m.events[i] = NEVER }
+    m.events[EVENT_LINE] = 2153
+    m.gpu.display_off = true
+    m.gpu.display_lines = 0x4_0010
+    m.spu.noise = 1
+    m.sio.buttons = 0xFFFF
+    m.sio.received = 0xFF
+    m.sio.card_flag = 8
 }
 
 // ---- plain memory ----
 
 @inline(always)
-pub fn ram32(m: M, p: u32) -> u32 { m.c.ram[(p >> 2) & 0x7_FFFF] }
+pub fn Machine.read_ram(m: Machine, p: u32) -> u32 { m.cpu.ram[(p >> 2) & 0x7_FFFF] }
 
 @inline(always)
-pub fn ram_w32(mut m: M, p: u32, v: u32) { m.c.ram[(p >> 2) & 0x7_FFFF] = v }
+pub fn Machine.write_ram(mut m: Machine, p: u32, v: u32) { m.cpu.ram[(p >> 2) & 0x7_FFFF] = v }
 
 @inline(always)
-pub fn bios32(m: M, p: u32) -> u32 { m.bios[(p >> 2) & 0x1_FFFF] }
+pub fn Machine.read_bios(m: Machine, p: u32) -> u32 { m.bios[(p >> 2) & 0x1_FFFF] }
 
 /// `old` with `n` bytes (1, 2 or 4) at address `p` replaced.
-@overflow(wrap) @inline(always)
-pub fn put(old: u32, p: u32, v: u32, n: u32) -> u32 {
+@overflow(wrap)
+@inline(always)
+pub fn merge(old: u32, p: u32, v: u32, n: u32) -> u32 {
     if n == 4 { return v }
     let s = (p & 3) * 8
     let k: u32 = if n == 1 { 0xFF } else { 0xFFFF }
@@ -244,88 +109,90 @@ pub fn put(old: u32, p: u32, v: u32, n: u32) -> u32 {
 }
 
 /// Everything that isn't main RAM. `p` is a physical address, `n` the size in bytes.
-@overflow(wrap) @inline(never)
-pub fn slow_rd(mut m: M, p: u32, n: u32) -> u32 {
-    if (p >> 10) == 0x7E000 { return m.c.scr[(p >> 2) & 255] >> ((p & 3) * 8) }
-    if (p >> 12) == 0x1F801 { return io_rd(mut m, p & 0xFFF, n) }
-    if (p >> 19) == 0x3F8 { return bios32(m, p) >> ((p & 3) * 8) }
+@overflow(wrap)
+@inline(never)
+pub fn Machine.read_bus(mut m: Machine, p: u32, n: u32) -> u32 {
+    if (p >> 10) == 0x7E000 { return m.cpu.scratchpad[(p >> 2) & 255] >> ((p & 3) * 8) }
+    if (p >> 12) == 0x1F801 { return read_register(mut m, p & 0xFFF, n) }
+    if (p >> 19) == 0x3F8 { return m.read_bios(p) >> ((p & 3) * 8) }
     0xFFFF_FFFF
 }
 
-@overflow(wrap) @inline(never)
-pub fn slow_wr(mut m: M, p: u32, v: u32, n: u32) {
-    if (p >> 10) == 0x7E000 { m.c.scr[(p >> 2) & 255] = put(m.c.scr[(p >> 2) & 255], p, v, n) }
-    else if (p >> 12) == 0x1F801 { io_wr(mut m, p & 0xFFF, v, n) }
+@overflow(wrap)
+@inline(never)
+pub fn Machine.write_bus(mut m: Machine, p: u32, v: u32, n: u32) {
+    if (p >> 10) == 0x7E000 { m.cpu.scratchpad[(p >> 2) & 255] = merge(m.cpu.scratchpad[(p >> 2) & 255], p, v, n) }
+    else if (p >> 12) == 0x1F801 { write_register(mut m, p & 0xFFF, v, n) }
 }
 
 // ---- interrupts and events ----
 
 /// Leave the CPU loop after this instruction, to look at interrupts and events again.
 @inline(always)
-pub fn kick(mut m: M) { m.next = 0 }
+pub fn Machine.kick(mut m: Machine) { m.next_event = 0 }
 
-pub fn raise(mut m: M, bit: u32) {
-    m.istat |= bit
-    m.next = 0
+pub fn Machine.raise(mut m: Machine, bit: u32) {
+    m.irq_status |= bit
+    m.next_event = 0
 }
 
 @overflow(wrap)
-pub fn at(mut m: M, slot: u32, delay: u64) {
-    m.ev[slot & 15] = m.cyc + delay
-    m.next = 0
+pub fn Machine.schedule(mut m: Machine, slot: u32, delay: u64) {
+    m.events[slot & 15] = m.clock + delay
+    m.next_event = 0
 }
 
 @overflow(wrap)
-pub fn events(mut m: M) needs { Sdl } {
-    for i in 0..EVS {
-        let t = m.ev[i]
-        if t <= m.cyc {
-            m.ev[i] = NEVER
-            due(mut m, i, t)
+pub fn Machine.run_events(mut m: Machine) needs { Sdl } {
+    for i in 0..EVENT_COUNT {
+        let t = m.events[i]
+        if t <= m.clock {
+            m.events[i] = NEVER
+            fire(mut m, i, t)
         }
     }
     let n = NEVER
-    for i in 0..16u32 { n = std.num.min(n, m.ev[i]) }
-    m.next = n
+    for i in 0..16u32 { n = std.num.min(n, m.events[i]) }
+    m.next_event = n
 }
 
 /// Apart from the loop above, which would have no registers left.
 @inline(never)
-fn due(mut m: M, i: u32, t: u64) needs { Sdl } {
+priv fn fire(mut m: Machine, i: u32, t: u64) needs { Sdl } {
     match i {
-        0 => line_event(mut m, t)
+        0 => end_line(mut m, t)
         1 => {
-            for k in 0..3u32 { tmr_sync(mut m, k) }
-            tmr_plan(mut m)
+            for k in 0..3u32 { Timer.sync(mut m, k) }
+            Timer.plan(mut m)
         }
-        2 => cd_command(mut m)
-        3 => cd_second(mut m)
-        4 => cd_sector(mut m, t)
+        2 => CdDrive.run_command(mut m)
+        3 => CdDrive.answer_again(mut m)
+        4 => CdDrive.next_sector(mut m, t)
         5 => {
-            m.jirq = true
-            raise(mut m, 0x80)
+            m.sio.irq = true
+            m.raise(0x80)
         }
-        _ => dma_end(mut m, i - EV_DMA)
+        _ => Dma.finish(mut m, i - EVENT_DMA)
     }
 }
 
 /// One scanline has passed.
 @overflow(wrap)
-fn line_event(mut m: M, t: u64) {
-    let pal = (m.dmode & 8) != 0
-    m.ev[EV_LINE] = t + (if pal { 2168 } else { 2153 })
-    if (m.tmode[1] & 0x100) != 0 { tmr_add(mut m, 1, 1) }
+priv fn end_line(mut m: Machine, t: u64) {
+    let pal = (m.gpu.display_mode & 8) != 0
+    m.events[EVENT_LINE] = t + (if pal { 2168 } else { 2153 })
+    if (m.timers[1].mode & 0x100) != 0 { Timer.advance(mut m, 1, 1) }
     // Sound is made in batches, of about 45 samples.
-    if m.line % 16 == 0 { spu_run(mut m) }
-    m.line += 1
-    if m.line == (if pal { 256 } else { 240 }) {
-        m.frames += 1
-        m.done = true
-        raise(mut m, 1)
+    if m.gpu.line % 16 == 0 { Spu.run(mut m) }
+    m.gpu.line += 1
+    if m.gpu.line == (if pal { 256 } else { 240 }) {
+        m.gpu.frames += 1
+        m.frame_done = true
+        m.raise(1)
     }
-    if m.line >= (if pal { 314 } else { 263 }) {
-        m.line = 0
-        m.field ^= 1
+    if m.gpu.line >= (if pal { 314 } else { 263 }) {
+        m.gpu.line = 0
+        m.gpu.field ^= 1
     }
 }
 
@@ -333,9 +200,9 @@ fn line_event(mut m: M, t: u64) {
 
 /// Cycles for each 11 ticks, or 0 for a timer that counts scanlines or stands still.
 @overflow(wrap)
-fn tmr_rate(m: M, i: u32) -> u64 {
-    let mode = m.tmode[i]
-    if i == 0 && (mode & 0x100) != 0 { return 7 * dot_div(m) }
+pub fn Timer.rate(m: Machine, i: u32) -> u64 {
+    let mode = m.timers[i].mode
+    if i == 0 && (mode & 0x100) != 0 { return 7 * m.gpu.dot_divider() }
     if i == 1 && (mode & 0x100) != 0 { return 0 }
     if i == 2 {
         if (mode & 7) == 1 || (mode & 7) == 7 { return 0 }
@@ -345,118 +212,118 @@ fn tmr_rate(m: M, i: u32) -> u64 {
 }
 
 @overflow(wrap)
-pub fn tmr_sync(mut m: M, i: u32) {
-    let rate = tmr_rate(m, i)
+pub fn Timer.sync(mut m: Machine, i: u32) {
+    let rate = Timer.rate(m, i)
     if rate == 0 {
-        m.tat[i] = m.cyc
+        m.timers[i].synced_at = m.clock
         return
     }
-    let n = (m.cyc - m.tat[i]) * 11 / rate
-    m.tat[i] += n * rate / 11
-    tmr_add(mut m, i, n.to_u32())
+    let n = (m.clock - m.timers[i].synced_at) * 11 / rate
+    m.timers[i].synced_at += n * rate / 11
+    Timer.advance(mut m, i, n.to_u32())
 }
 
 @overflow(wrap)
-fn tmr_add(mut m: M, i: u32, n: u32) {
+pub fn Timer.advance(mut m: Machine, i: u32, n: u32) {
     if n == 0 { return }
-    let mode = m.tmode[i]
-    let tgt = if m.ttgt[i] == 0 { 0x1_0000 } else { m.ttgt[i] }
-    let old = m.tcnt[i]
+    let mode = m.timers[i].mode
+    let target = if m.timers[i].target == 0 { 0x1_0000 } else { m.timers[i].target }
+    let old = m.timers[i].count
     let now = old + n
     let hit: u32 = 0
-    if old < tgt && now >= tgt {
+    if old < target && now >= target {
         hit = 0x10
-        m.tmode[i] |= 0x800
-        if (mode & 8) != 0 { now %= tgt }
+        m.timers[i].mode |= 0x800
+        if (mode & 8) != 0 { now %= target }
     }
     if now > 0xFFFF {
         hit |= 0x20
-        m.tmode[i] |= 0x1000
+        m.timers[i].mode |= 0x1000
         now &= 0xFFFF
     }
-    m.tcnt[i] = now
-    if (mode & hit) != 0 && !m.tshot[i] {
-        if (mode & 0x40) == 0 { m.tshot[i] = true }
-        raise(mut m, 0x10 << i)
+    m.timers[i].count = now
+    if (mode & hit) != 0 && !m.timers[i].fired {
+        if (mode & 0x40) == 0 { m.timers[i].fired = true }
+        m.raise(0x10 << i)
     }
 }
 
 /// When does the next timer interrupt come? That only changes with a timer event or a write to a timer.
 @overflow(wrap)
-fn tmr_plan(mut m: M) {
+pub fn Timer.plan(mut m: Machine) {
     let best = NEVER
     for i in 0..3u32 {
-        let mode = m.tmode[i]
-        let rate = tmr_rate(m, i)
-        if (mode & 0x30) != 0 && rate != 0 && !m.tshot[i] {
-            let c = m.tcnt[i]
-            let goal: u32 = if (mode & 0x10) != 0 && c < m.ttgt[i] { m.ttgt[i] } else { 0x1_0000 }
-            let t = m.tat[i] + (goal - c).to_u64() * rate / 11 + 1
+        let mode = m.timers[i].mode
+        let rate = Timer.rate(m, i)
+        if (mode & 0x30) != 0 && rate != 0 && !m.timers[i].fired {
+            let c = m.timers[i].count
+            let goal: u32 = if (mode & 0x10) != 0 && c < m.timers[i].target { m.timers[i].target } else { 0x1_0000 }
+            let t = m.timers[i].synced_at + (goal - c).to_u64() * rate / 11 + 1
             if t < best { best = t }
         }
     }
-    if best != NEVER && best < m.cyc + 32 { best = m.cyc + 32 }
-    m.ev[EV_TMR] = best
+    if best != NEVER && best < m.clock + 32 { best = m.clock + 32 }
+    m.events[EVENT_TIMER] = best
 }
 
 // ---- DMA ----
 
 @overflow(wrap)
-fn dma_wr(mut m: M, reg: u32, w: u32) {
+pub fn Dma.write(mut m: Machine, reg: u32, w: u32) {
     // Channel 6 only has three control bits, one of which has to start it, and always counts down.
     let v = if reg == 26 { (w & 0x5100_0000) | 2 } else { w }
     if reg == 29 {
-        m.dma[29] = (m.dma[29] & 0x7F00_0000 & ~v) | (v & 0xFF_803F)
+        m.dma.registers[29] = (m.dma.registers[29] & 0x7F00_0000 & ~v) | (v & 0xFF_803F)
         return
     }
-    m.dma[reg & 31] = v
-    if (reg & 3) == 2 && reg < 28 && (v & 0x100_0000) != 0 && (reg != 26 || (v & 0x1000_0000) != 0) { dma_go(mut m, reg >> 2) }
+    m.dma.registers[reg & 31] = v
+    if (reg & 3) == 2 && reg < 28 && (v & 0x100_0000) != 0 && (reg != 26 || (v & 0x1000_0000) != 0) { Dma.start(mut m, reg >> 2) }
 }
 
 @overflow(wrap)
-fn dma_end(mut m: M, ch: u32) {
-    m.dma[(ch * 4 + 2) & 31] &= ~0x1100_0000
-    let icr = m.dma[29]
-    if (icr & (0x1_0000 << ch)) != 0 {
-        m.dma[29] |= 0x100_0000 << ch
-        if (icr & 0x80_0000) != 0 { raise(mut m, 8) }
+pub fn Dma.finish(mut m: Machine, channel: u32) {
+    m.dma.registers[(channel * 4 + 2) & 31] &= ~0x1100_0000
+    let icr = m.dma.registers[29]
+    if (icr & (0x1_0000 << channel)) != 0 {
+        m.dma.registers[29] |= 0x100_0000 << channel
+        if (icr & 0x80_0000) != 0 { m.raise(8) }
     }
 }
 
 /// Moves everything at once; only the "finished" interrupt takes time.
 @overflow(wrap)
-fn dma_go(mut m: M, ch: u32) {
-    let base = m.dma[(ch * 4) & 31]
-    let bcr = m.dma[(ch * 4 + 1) & 31]
-    let ctl = m.dma[(ch * 4 + 2) & 31]
+pub fn Dma.start(mut m: Machine, channel: u32) {
+    let base = m.dma.registers[(channel * 4) & 31]
+    let bcr = m.dma.registers[(channel * 4 + 1) & 31]
+    let ctl = m.dma.registers[(channel * 4 + 2) & 31]
     let sync = (ctl >> 9) & 3
     let step: u32 = if (ctl & 2) != 0 { 0xFFFF_FFFC } else { 4 }
     let bs = bcr & 0xFFFF
     let n: u32 = if sync == 1 { bs * (bcr >> 16) } else if bs == 0 { 0x1_0000 } else { bs }
     let a = base
-    match ch {
+    match channel {
         0 => { for _ in 0..n {
-            mdec_in(mut m, ram32(m, a))
+            Mdec.write(mut m, m.read_ram(a))
             a += step
         } }
         1 => {
-            if m.mop + n > m.moutn {
-                m.mpend = true
+            if m.mdec.output_at + n > m.mdec.output_len {
+                m.mdec.dma_waiting = true
                 return
             }
             for k in 0..n {
-                ram_w32(mut m, a, m.mout[(m.mop + k) & 0x3_FFFF])
+                m.write_ram(a, m.mdec.output[(m.mdec.output_at + k) & 0x3_FFFF])
                 a += step
             }
-            m.mop += n
+            m.mdec.output_at += n
         }
         2 => {
             if sync == 2 {
                 n = 0
                 for _ in 0..0x2_0000u32 {
-                    let h = ram32(m, a)
+                    let h = m.read_ram(a)
                     let c = h >> 24
-                    for k in 1..=c { gp0(mut m, ram32(m, a + k * 4)) }
+                    for k in 1..=c { m.gpu.gp0(m.read_ram(a + k * 4)) }
                     n += c + 1
                     a = h & 0xFF_FFFF
                     if (h & 0x80_0000) != 0 { break }
@@ -465,9 +332,9 @@ fn dma_go(mut m: M, ch: u32) {
                 let k = n
                 while k != 0 {
                     // Whole rows of a picture go at once.
-                    let w = if step == 4 { upload_row(mut m, a, k) } else { 0 }
+                    let w = if step == 4 { m.gpu.upload_row(m.cpu.ram, a, k) } else { 0 }
                     if w == 0 {
-                        gp0(mut m, ram32(m, a))
+                        m.gpu.gp0(m.read_ram(a))
                         w = 1
                     }
                     a += step * w
@@ -475,84 +342,84 @@ fn dma_go(mut m: M, ch: u32) {
                 }
             } else {
                 for _ in 0..n {
-                    let v = gpu_read(mut m)
-                    ram_w32(mut m, a, v)
+                    let v = m.gpu.read()
+                    m.write_ram(a, v)
                     a += step
                 }
             }
         }
         3 => {
             for _ in 0..n {
-                let v = cd_word(mut m)
-                ram_w32(mut m, a, v)
+                let v = CdDrive.read_word(mut m)
+                m.write_ram(a, v)
                 a += step
             }
-            if m.page[(base >> 12) & 511] || m.page[(a >> 12) & 511] { jit_check(mut m) }
+            if m.jit.pages[(base >> 12) & 511] || m.jit.pages[(a >> 12) & 511] { Recompiler.recheck(mut m) }
         }
         4 => { for _ in 0..n {
-            let t = m.staddr & 0x7_FFFC
+            let t = m.spu.transfer_address & 0x7_FFFC
             if (ctl & 1) != 0 {
-                let v = ram32(m, a)
-                for k in 0..4u32 { m.sram[t | k] = (v >> (k * 8)).to_u8() }
-            } else { ram_w32(mut m, a, m.sram[t].to_u32() | (m.sram[t | 1].to_u32() << 8) | (m.sram[t | 2].to_u32() << 16) | (m.sram[t | 3].to_u32() << 24)) }
-            m.staddr = (m.staddr + 4) & 0x7_FFFF
+                let v = m.read_ram(a)
+                for k in 0..4u32 { m.spu.ram[t | k] = (v >> (k * 8)).to_u8() }
+            } else { m.write_ram(a, m.spu.ram[t].to_u32() | (m.spu.ram[t | 1].to_u32() << 8) | (m.spu.ram[t | 2].to_u32() << 16) | (m.spu.ram[t | 3].to_u32() << 24)) }
+            m.spu.transfer_address = (m.spu.transfer_address + 4) & 0x7_FFFF
             a += step
         } }
         6 => {
             for k in 0..n {
-                ram_w32(mut m, a, if k == n - 1 { 0xFF_FFFF } else { (a - 4) & 0x1F_FFFF })
+                m.write_ram(a, if k == n - 1 { 0xFF_FFFF } else { (a - 4) & 0x1F_FFFF })
                 a -= 4
             }
         }
         _ => {}
     }
-    if sync != 0 { m.dma[(ch * 4) & 31] = a & 0xFF_FFFF }
-    if ch == 6 || ch == 3 {
-        m.cyc += n.to_u64()
-        dma_end(mut m, ch)
-    } else { at(mut m, EV_DMA + ch, n.to_u64() * (if ch == 1 { 8 } else { 1 }) + 40) }
+    if sync != 0 { m.dma.registers[(channel * 4) & 31] = a & 0xFF_FFFF }
+    if channel == 6 || channel == 3 {
+        m.clock += n.to_u64()
+        Dma.finish(mut m, channel)
+    } else { m.schedule(EVENT_DMA + channel, n.to_u64() * (if channel == 1 { 8 } else { 1 }) + 40) }
 }
 
 // ---- I/O registers; `p` is the low 12 bits of 0x1F801xxx ----
 
 @overflow(wrap)
-fn io_rd(mut m: M, p: u32, n: u32) -> u32 {
+priv fn read_register(mut m: Machine, p: u32, n: u32) -> u32 {
     if p >= 0xC00 {
-        let lo = spu_rd(m, p & 0x3FE)
-        return if n == 4 { lo | (spu_rd(m, (p & 0x3FE) + 2) << 16) } else { lo >> ((p & 1) * 8) }
+        let lo = Spu.read(m, p & 0x3FE)
+        return if n == 4 { lo | (Spu.read(m, (p & 0x3FE) + 2) << 16) } else { lo >> ((p & 1) * 8) }
     }
-    if p >= 0x800 && p < 0x804 { return cd_rd(mut m, p & 3) }
+    if p >= 0x800 && p < 0x804 { return CdDrive.read(mut m, p & 3) }
     let sh = (p & 3) * 8
     let v: u32 = match p & 0xFFC {
-        0x040 => { return sio_rx(mut m) }
-        0x044 => sio_stat(m)
-        0x048 => m.jmode | (m.jctl << 16)
-        0x04C => m.jbaud << 16
-        0x070 => m.istat
-        0x074 => m.imask
+        0x040 => { return m.sio.read() }
+        0x044 => m.sio.status()
+        0x048 => m.sio.mode | (m.sio.control << 16)
+        0x04C => m.sio.baud << 16
+        0x070 => m.irq_status
+        0x074 => m.irq_mask
         0x0F4 => {
-            let i = m.dma[29]
+            let i = m.dma.registers[29]
             let on = (i & 0x8000) != 0 || ((i & 0x80_0000) != 0 && ((i >> 24) & (i >> 16) & 0x7F) != 0)
             i | (if on { 0x8000_0000 } else { 0 })
         }
-        0x810 => gpu_read(mut m)
-        0x814 => gpu_stat(m)
-        0x820 => mdec_rd(mut m)
-        0x824 => mdec_stat(m)
+        0x810 => m.gpu.read()
+        0x814 => m.gpu.status()
+        0x820 => m.mdec.read()
+        0x824 => m.mdec.status()
         _ => {
-            if p >= 0x080 && p < 0x100 { m.dma[((p - 0x80) >> 2) & 31] }
+            if p >= 0x080 && p < 0x100 { m.dma.registers[((p - 0x80) >> 2) & 31] }
             else if p >= 0x100 && p < 0x130 {
                 let i = (p >> 4) & 3
                 if i == 3 { return 0 }
-                tmr_sync(mut m, i)
+                Timer.sync(mut m, i)
                 match (p >> 2) & 3 {
-                    0 => m.tcnt[i]
+                    0 => m.timers[i].count
                     1 => {
-                        let v = m.tmode[i] | 0x400
-                        m.tmode[i] &= ~0x1800
+                        let v = m.timers[i].mode | 0x400
+                        m.timers[i].mode &= ~0x1800
                         v
                     }
-                    _ => m.ttgt[i]
+                    _ => m.timers[i].target
                 }
             } else { 0 }
         }
@@ -561,54 +428,54 @@ fn io_rd(mut m: M, p: u32, n: u32) -> u32 {
 }
 
 @overflow(wrap)
-fn io_wr(mut m: M, p: u32, v0: u32, n: u32) {
+priv fn write_register(mut m: Machine, p: u32, v0: u32, n: u32) {
     if p >= 0xC00 {
-        spu_wr(mut m, p & 0x3FE, v0 & 0xFFFF)
-        if n == 4 { spu_wr(mut m, (p & 0x3FE) + 2, v0 >> 16) }
+        Spu.write(mut m, p & 0x3FE, v0 & 0xFFFF)
+        if n == 4 { Spu.write(mut m, (p & 0x3FE) + 2, v0 >> 16) }
         return
     }
     if p >= 0x800 && p < 0x804 {
-        cd_wr(mut m, p & 3, v0 & 0xFF)
+        CdDrive.write(mut m, p & 3, v0 & 0xFF)
         return
     }
     let sh = (p & 3) * 8
     let v = v0 << sh
     match p & 0xFFC {
-        0x040 => sio_tx(mut m, v0 & 0xFF)
-        0x048 => { if sh != 0 { sio_ctl(mut m, v0 & 0xFFFF) } else { m.jmode = v0 & 0xFFFF } }
-        0x04C => { m.jbaud = v >> 16 }
-        0x070 => { m.istat &= v | (if n == 4 { 0 } else { ~(0xFFFF << sh) }) }
+        0x040 => Sio.write(mut m, v0 & 0xFF)
+        0x048 => { if sh != 0 { m.sio.control(v0 & 0xFFFF) } else { m.sio.mode = v0 & 0xFFFF } }
+        0x04C => { m.sio.baud = v >> 16 }
+        0x070 => { m.irq_status &= v | (if n == 4 { 0 } else { ~(0xFFFF << sh) }) }
         0x074 => {
-            m.imask = v & 0x7FF
-            kick(mut m)
+            m.irq_mask = v & 0x7FF
+            m.kick()
         }
-        0x810 => gp0(mut m, v)
-        0x814 => gp1(mut m, v)
-        0x820 => mdec_in(mut m, v)
-        0x824 => mdec_ctl(mut m, v)
+        0x810 => m.gpu.gp0(v)
+        0x814 => m.gpu.gp1(v)
+        0x820 => Mdec.write(mut m, v)
+        0x824 => m.mdec.control(v)
         _ => {
             if p >= 0x080 && p < 0x100 {
                 let reg = (p - 0x80) >> 2
-                if n == 4 { dma_wr(mut m, reg, v) } else {
+                if n == 4 { Dma.write(mut m, reg, v) } else {
                     let mask: u32 = (if n == 1 { 0xFF } else { 0xFFFF }) << sh
-                    let keep = if reg == 29 { m.dma[29] & 0xFF_FFFF } else { m.dma[reg & 31] }
-                    dma_wr(mut m, reg, (keep & ~mask) | (v & mask))
+                    let keep = if reg == 29 { m.dma.registers[29] & 0xFF_FFFF } else { m.dma.registers[reg & 31] }
+                    Dma.write(mut m, reg, (keep & ~mask) | (v & mask))
                 }
             } else if p >= 0x100 && p < 0x130 {
                 let i = (p >> 4) & 3
                 if i == 3 { return }
-                tmr_sync(mut m, i)
+                Timer.sync(mut m, i)
                 match (p >> 2) & 3 {
-                    0 => { m.tcnt[i] = v & 0xFFFF }
+                    0 => { m.timers[i].count = v & 0xFFFF }
                     1 => {
-                        m.tmode[i] = v & 0x3FF
-                        m.tcnt[i] = 0
-                        m.tat[i] = m.cyc
-                        m.tshot[i] = false
+                        m.timers[i].mode = v & 0x3FF
+                        m.timers[i].count = 0
+                        m.timers[i].synced_at = m.clock
+                        m.timers[i].fired = false
                     }
-                    _ => { m.ttgt[i] = v & 0xFFFF }
+                    _ => { m.timers[i].target = v & 0xFFFF }
                 }
-                at(mut m, EV_TMR, 0)
+                m.schedule(EVENT_TIMER, 0)
             }
         }
     }

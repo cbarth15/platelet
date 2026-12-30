@@ -4,7 +4,7 @@
 /// The program is linked without Blood's runtime (see build.sh), so there is no heap here, and no `str`.
 namespace platelet
 
-extern service Sdl {
+priv extern service Sdl {
     fn init(flags: u32) -> i32 = "SDL_Init"
     fn quit() -> () = "SDL_Quit"
     fn delay(ms: u32) -> () = "SDL_Delay"
@@ -40,11 +40,11 @@ extern service Sdl {
     fn print(f: i32, @ptr b: [u8], n: u64) -> i64 = "write"
 }
 
-extern service Again {
+priv extern service Again {
     fn go(m: u64, argc: i32, argv: u64) -> i32 = "platelet_run"
 }
 
-const HELP: str = """
+priv const HELP: str = """
 platelet: a tiny, fast PlayStation emulator that many games won't run on
 
   platelet [--bios FILE] [--card FILE] [--intro] [--nojit] [--tty] GAME
@@ -61,11 +61,11 @@ Enter start, Backspace select, Tab fast forward, F11 full screen, Esc quit
 /// The whole console is one block of zeroed memory from the system.
 @export("platelet_main")
 pub fn platelet_main(argc: i32, argv: u64) -> i32 {
-    provide { Sys, Again } { Again.go(Sys.map(0, std.mem.size_of<M>(), 3, 0x22, -1, 0), argc, argv) }
+    provide { Sys, Again } { Again.go(Sys.map(0, std.mem.size_of<Machine>(), 3, 0x22, -1, 0), argc, argv) }
 }
 
 @export("platelet_run")
-pub fn platelet_run(mut m: M, argc: i32, argv: u64) -> i32 {
+pub fn platelet_run(mut m: Machine, argc: i32, argv: u64) -> i32 {
     provide { Sdl, Sys } {
         if !setup(mut m, argc, argv, 1) { return 1 }
         // Unsafe only for the recompiler: see `Jit`.
@@ -77,27 +77,27 @@ pub fn platelet_run(mut m: M, argc: i32, argv: u64) -> i32 {
 // ---- files and options ----
 
 /// Bytes up to the first zero.
-fn length(b: [u8]) -> u32 {
+priv fn length(b: [u8]) -> u32 {
     let n: u32 = 0
     while n < 1023 && b[n] != 0 { n += 1 }
     n
 }
 
-fn ends(b: [u8], n: u32, a: u8, c: u8, d: u8) -> bool {
+priv fn ends(b: [u8], n: u32, a: u8, c: u8, d: u8) -> bool {
     n > 4 && (b[n - 3] | 32) == a && (b[n - 2] | 32) == c && (b[n - 1] | 32) == d
 }
 
 /// `m.path` = `m.name` up to `n`, then a suffix.
 @overflow(wrap)
-fn beside(mut m: M, n: u32, end: [u8]) {
+priv fn beside(mut m: Machine, n: u32, end: [u8]) {
     m.path = m.name
     for i in 0..end.len().to_u32() { m.path[(n + i) & 1023] = end[i] }
 }
 
 /// Read the command line, from argument `first` on, and load what it names. False if that's impossible.
 @overflow(wrap)
-pub fn setup(mut m: M, argc: i32, argv: u64, first: u32) -> bool needs { Sdl, Sys } {
-    reset(mut m)
+pub fn setup(mut m: Machine, argc: i32, argv: u64, first: u32) -> bool needs { Sdl, Sys } {
+    m.reset()
     let argn = std.num.min(argc.to_u32(), 63)
     let _ = Sdl.pointers(mut m.arg, argv, argn.to_u64() * 8)
     let (bios, card): (u64, u64) = (0, 0)
@@ -115,7 +115,7 @@ pub fn setup(mut m: M, argc: i32, argv: u64, first: u32) -> bool needs { Sdl, Sy
                 }
                 'i' => { intro = true }
                 'n' => { slow = true }
-                't' => { m.tty = true }
+                't' => { m.tty.enabled = true }
                 _ => { named = false; break }
             }
         } else {
@@ -143,10 +143,10 @@ pub fn setup(mut m: M, argc: i32, argv: u64, first: u32) -> bool needs { Sdl, Sy
         if ends(m.name, n, 'c', 'u', 'e') { if !cue(mut m) { return sorry(c"Can't read this cue sheet, or a file it names.") } } else {
             let f = Sdl.open(m.name, c"rb")
             if f == 0 { return sorry(c"Can't open the game.") }
-            if ends(m.name, n, 'e', 'x', 'e') { m.exen = Sdl.read(f, mut m.exe, 1, 2099200).to_u32() } else {
-                m.file[0] = f
-                m.trkn = 1
-                m.leadout = (Sdl.size(f) / 2352).to_u32()
+            if ends(m.name, n, 'e', 'x', 'e') { m.program_len = Sdl.read(f, mut m.program, 1, 2099200).to_u32() } else {
+                m.cd.files[0] = f
+                m.cd.track_count = 1
+                m.cd.leadout = (Sdl.size(f) / 2352).to_u32()
             }
         }
         if !intro { m.bios[0x6000] = TRAP_SHELL }
@@ -154,28 +154,28 @@ pub fn setup(mut m: M, argc: i32, argv: u64, first: u32) -> bool needs { Sdl, Sy
     // The memory card.
     if card != 0 { let _ = Sdl.copy(mut m.path, card, 1024) } else { beside(mut m, n, ".mcd") }
     m.name = m.path
-    card_format(mut m)
+    m.sio.format_card()
     let f = Sdl.open(m.name, c"rb")
     if f != 0 {
-        let _ = Sdl.read(f, mut m.card, 1, 131072)
+        let _ = Sdl.read(f, mut m.sio.card, 1, 131072)
         let _ = Sdl.close(f)
     }
-    if !slow { jit_start(mut m) }
+    if !slow { m.jit.start() }
     true
 }
 
-fn sorry(text: std.ffi.CStr) -> bool needs { Sdl } {
+priv fn sorry(text: std.ffi.CStr) -> bool needs { Sdl } {
     let _ = Sdl.error(0x10, c"Platelet", text, 0)
     false
 }
 
 /// The next number in the cue sheet, after anything else on the line.
 @overflow(wrap)
-fn number(m: M, mut i: u32) -> u32 {
-    while m.exe[i] != 10 && m.exe[i] != 0 && (m.exe[i] < '0' || m.exe[i] > '9') { i += 1 }
+priv fn number(m: Machine, mut i: u32) -> u32 {
+    while m.program[i] != 10 && m.program[i] != 0 && (m.program[i] < '0' || m.program[i] > '9') { i += 1 }
     let v: u32 = 0
-    while m.exe[i] >= '0' && m.exe[i] <= '9' {
-        v = v * 10 + (m.exe[i] - '0').to_u32()
+    while m.program[i] >= '0' && m.program[i] <= '9' {
+        v = v * 10 + (m.program[i] - '0').to_u32()
         i += 1
     }
     v
@@ -183,71 +183,71 @@ fn number(m: M, mut i: u32) -> u32 {
 
 /// Read a cue sheet: one file for all tracks, or one for each. Nothing needs `m.exe` now, so it holds the text.
 @overflow(wrap)
-fn cue(mut m: M) -> bool needs { Sdl } {
+priv fn cue(mut m: Machine) -> bool needs { Sdl } {
     let f = Sdl.open(m.name, c"rb")
     if f == 0 { return false }
-    let end = Sdl.read(f, mut m.exe, 1, 65536).to_u32()
+    let end = Sdl.read(f, mut m.program, 1, 65536).to_u32()
     let _ = Sdl.close(f)
     let dir = length(m.name)
     while dir > 0 && m.name[(dir - 1) & 1023] != '/' { dir -= 1 }
     let (files, base, size): (u32, u32, u32) = (0, 0, 0)
-    let pre = NONE
+    let pre = NOWHERE
     let i: u32 = 0
     while i < end {
-        while m.exe[i] == ' ' || m.exe[i] == 9 { i += 1 }
-        let word = m.exe[i].to_u32() | (m.exe[i + 1].to_u32() << 8)
+        while m.program[i] == ' ' || m.program[i] == 9 { i += 1 }
+        let word = m.program[i].to_u32() | (m.program[i + 1].to_u32() << 8)
         if word == 0x4946 {
             // FILE "name" BINARY
-            while i < end && m.exe[i] != '"' { i += 1 }
+            while i < end && m.program[i] != '"' { i += 1 }
             i += 1
-            let k: u32 = if m.exe[i] == '/' { 0 } else { dir }
+            let k: u32 = if m.program[i] == '/' { 0 } else { dir }
             m.path = m.name
-            while i < end && m.exe[i] != '"' {
-                m.path[k & 1023] = m.exe[i]
+            while i < end && m.program[i] != '"' {
+                m.path[k & 1023] = m.program[i]
                 i += 1
                 k += 1
             }
             m.path[k & 1023] = 0
             let f = Sdl.open(m.path, c"rb")
             if f == 0 || files == 100 { return false }
-            m.file[files] = f
+            m.cd.files[files] = f
             files += 1
             base += size
             size = (Sdl.size(f) / 2352).to_u32()
-        } else if word == 0x5254 { pre = NONE } else if word == 0x4E49 {
+        } else if word == 0x5254 { pre = NOWHERE } else if word == 0x4E49 {
             // INDEX nn mm:ss:ff
             let index = number(m, mut i)
             let at = (number(m, mut i) * 60 + number(m, mut i)) * 75 + number(m, mut i)
             if index == 0 { pre = base + at }
-            if index == 1 && files > 0 && m.trkn < 100 {
-                m.trk[m.trkn] = Track { start: base + at, pre: if pre == NONE { base + at } else { pre }, file: files - 1, off: at }
-                m.trkn += 1
+            if index == 1 && files > 0 && m.cd.track_count < 100 {
+                m.cd.tracks[m.cd.track_count] = Track { start: base + at, pre: if pre == NOWHERE { base + at } else { pre }, file: files - 1, off: at }
+                m.cd.track_count += 1
             }
         }
-        while i < end && m.exe[i] != 10 { i += 1 }
+        while i < end && m.program[i] != 10 { i += 1 }
         i += 1
     }
-    m.leadout = base + size
-    m.trkn > 0
+    m.cd.leadout = base + size
+    m.cd.track_count > 0
 }
 
-pub fn save_card(mut m: M) needs { Sdl } {
+pub fn save_card(mut m: Machine) needs { Sdl } {
     let f = Sdl.open(m.name, c"wb")
     if f == 0 { return }
-    let _ = Sdl.write(f, m.card, 1, 131072)
+    let _ = Sdl.write(f, m.sio.card, 1, 131072)
     let _ = Sdl.close(f)
-    m.dirty = false
+    m.sio.card_changed = false
 }
 
-pub fn flush_tty(mut m: M) needs { Sdl } {
-    let _ = Sdl.print(1, m.ttyb, std.num.min(m.ttyn, 4096).to_u64())
-    m.ttyn = 0
+pub fn flush_tty(mut m: Machine) needs { Sdl } {
+    let _ = Sdl.print(1, m.tty.text, std.num.min(m.tty.len, 4096).to_u64())
+    m.tty.len = 0
 }
 
 // ---- playing ----
 
 /// The pad bit for a key, by scancode.
-fn key(c: u32) -> u32 {
+priv fn key(c: u32) -> u32 {
     match c {
         42 => 0x0001
         40 => 0x0008
@@ -267,10 +267,10 @@ fn key(c: u32) -> u32 {
     }
 }
 
-const BUTTONS: [u16; 16] = [0x4000, 0x2000, 0x8000, 0x1000, 1, 0, 8, 2, 4, 0x400, 0x800, 0x10, 0x40, 0x80, 0x20, 0]
+priv const BUTTONS: [u16; 16] = [0x4000, 0x2000, 0x8000, 0x1000, 1, 0, 8, 2, 4, 0x400, 0x800, 0x10, 0x40, 0x80, 0x20, 0]
 
 @overflow(wrap)
-fn play(mut m: M) needs { Sdl, Jit } {
+priv fn play(mut m: Machine) needs { Sdl, Jit } {
     let _ = Sdl.init(0x2030)
     let win = Sdl.window(c"Platelet", 0x2FFF_0000, 0x2FFF_0000, 960, 720, 0x20)
     let ren = Sdl.renderer(win, -1, 0)
@@ -293,27 +293,27 @@ fn play(mut m: M) needs { Sdl, Jit } {
     let (fast, full, quit) = (false, false, false)
     while !quit {
         while Sdl.poll(mut e) != 0 {
-            let kind = word(e, 0)
+            let kind = word_at(e, 0)
             let on = kind == 0x300 || kind == 0x651
             match kind {
                 0x100 => { quit = true }
                 0x300 | 0x301 => {
-                    let c = word(e, 16)
+                    let c = word_at(e, 16)
                     if c == 41 { quit = true }
                     if c == 43 { fast = on }
                     if c == 68 && on && e[13] == 0 {
                         full = !full
                         let _ = Sdl.fullscreen(win, if full { 0x1001 } else { 0 })
                     }
-                    m.pad = if on { m.pad & ~key(c) } else { m.pad | key(c) }
+                    m.sio.buttons = if on { m.sio.buttons & ~key(c) } else { m.sio.buttons | key(c) }
                 }
                 0x651 | 0x652 => {
                     let b = BUTTONS[(e[12] & 15).to_u64()].to_u32()
-                    m.pad = if on { m.pad & ~b } else { m.pad | b }
+                    m.sio.buttons = if on { m.sio.buttons & ~b } else { m.sio.buttons | b }
                 }
                 0x650 => {
                     // Sticks act as the direction pad, triggers as L2 and R2.
-                    let v = (word(e, 16) & 0xFFFF).to_i16().to_i32()
+                    let v = (word_at(e, 16) & 0xFFFF).to_i16().to_i32()
                     let (lo, hi): (u32, u32) = match e[12] {
                         0 => (0x80, 0x20)
                         1 => (0x10, 0x40)
@@ -321,23 +321,23 @@ fn play(mut m: M) needs { Sdl, Jit } {
                         5 => (0, 0x200)
                         _ => (0, 0)
                     }
-                    m.pad |= lo | hi
-                    if v < -16000 { m.pad &= ~lo }
-                    if v > 16000 { m.pad &= ~hi }
+                    m.sio.buttons |= lo | hi
+                    if v < -16000 { m.sio.buttons &= ~lo }
+                    if v > 16000 { m.sio.buttons &= ~hi }
                 }
-                0x653 => { let _ = Sdl.joystick(word(e, 8).to_i32()) }
+                0x653 => { let _ = Sdl.joystick(word_at(e, 8).to_i32()) }
                 _ => {}
             }
         }
-        run(mut m)
-        if m.tty { flush_tty(mut m) }
-        if !fast || m.frames % 8 == 0 {
-            let (at, w, h) = screen(m)
+        m.run_frame()
+        if m.tty.enabled { flush_tty(mut m) }
+        if !fast || m.gpu.frames % 8 == 0 {
+            let (at, w, h) = m.gpu.screen()
             let _ = Sdl.clear(ren)
-            if !m.doff {
-                let tex = if (m.dmode & 0x10) != 0 { t24 } else { t15 }
+            if !m.gpu.display_off {
+                let tex = if (m.gpu.display_mode & 0x10) != 0 { t24 } else { t15 }
                 let src: [i32; 4] = [0, 0, w.to_i32(), h.to_i32()]
-                let _ = Sdl.update(tex, src, m.vram[at.to_u64()..524288], 2048)
+                let _ = Sdl.update(tex, src, m.gpu.vram[at.to_u64()..524288], 2048)
                 let _ = Sdl.draw(ren, tex, src, 0)
             }
             Sdl.present(ren)
@@ -345,8 +345,8 @@ fn play(mut m: M) needs { Sdl, Jit } {
         if !fast {
             // A frame lasts as long as its sound. Going 1/64 faster or slower keeps 30 to 60 ms of it waiting;
             // when that's nearly gone, the next frame comes at once.
-            let _ = Sdl.queue(dev, m.out, m.outn * 4)
-            let step = m.outn.to_u64() * Sdl.second() / 44100
+            let _ = Sdl.queue(dev, m.spu.output, m.spu.output_len * 4)
+            let step = m.spu.output_len.to_u64() * Sdl.second() / 44100
             let wait = Sdl.queued(dev) / 4
             due += step
             if wait < 1323 && dev != 0 { due -= if wait < 512 { step } else { step / 64 } }
@@ -355,9 +355,9 @@ fn play(mut m: M) needs { Sdl, Jit } {
             if due + step * 4 < now || due > now + step * 4 { due = now }
             while Sdl.ticks() < due { Sdl.delay(1) }
         }
-        m.outn = 0
-        if m.dirty && (m.frames % 32 == 0 || quit) { save_card(mut m) }
+        m.spu.output_len = 0
+        if m.sio.card_changed && (m.gpu.frames % 32 == 0 || quit) { save_card(mut m) }
     }
-    if m.dirty { save_card(mut m) }
+    if m.sio.card_changed { save_card(mut m) }
     Sdl.quit()
 }

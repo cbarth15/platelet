@@ -1,71 +1,83 @@
 /// The geometry coprocessor. Exact arithmetic, but the overflow flags of MAC1 to MAC3 are left out.
 namespace platelet
 
-/// Element `i` of the 16-bit values packed from control register `base`.
-@overflow(wrap) @inline(always)
-fn gh(m: M, base: u32, i: u32) -> i64 {
-    (m.c.gc[(base + (i >> 1)) & 31] >> ((i & 1) * 16)).to_i16().to_i64()
+/// The coprocessor's registers, as the console numbers them.
+@repr(C)
+pub struct Gte {
+    pub data: [u32; 32]
+    pub control: [u32; 32]
 }
 
-@overflow(wrap) @inline(always)
-fn gir(m: M, i: u32) -> i64 { m.c.gd[(8 + i) & 31].to_i32().to_i64() }
+/// Element `i` of the 16-bit values packed from control register `base`.
+@overflow(wrap)
+@inline(always)
+priv fn Gte.half(gte: Gte, base: u32, i: u32) -> i64 {
+    (gte.control[(base + (i >> 1)) & 31] >> ((i & 1) * 16)).to_i16().to_i64()
+}
 
-@overflow(wrap) @inline(always)
-fn sat(mut m: M, v: i64, lo: i64, hi: i64, bit: u32) -> i64 {
+@overflow(wrap)
+@inline(always)
+priv fn Gte.ir(gte: Gte, i: u32) -> i64 { gte.data[(8 + i) & 31].to_i32().to_i64() }
+
+@overflow(wrap)
+@inline(always)
+priv fn Gte.saturate(mut gte: Gte, v: i64, lo: i64, hi: i64, bit: u32) -> i64 {
     if v < lo {
-        m.c.gc[31] |= bit
+        gte.control[31] |= bit
         lo
     } else if v > hi {
-        m.c.gc[31] |= bit
+        gte.control[31] |= bit
         hi
     } else { v }
 }
 
 /// Store MACi and IRi (i is 1 to 3).
-@overflow(wrap) @inline(always)
-fn mac(mut m: M, i: u32, v: i64, sf: i64, lm: i64) {
+@overflow(wrap)
+@inline(always)
+priv fn Gte.set_mac(mut gte: Gte, i: u32, v: i64, sf: i64, lm: i64) {
     let t = (v >> sf).to_i32().to_i64()
-    m.c.gd[(24 + i) & 31] = t.to_u32()
-    m.c.gd[(8 + i) & 31] = sat(mut m, t, lm, 0x7FFF, 0x200_0000 >> i).to_u32()
+    gte.data[(24 + i) & 31] = t.to_u32()
+    gte.data[(8 + i) & 31] = gte.saturate(t, lm, 0x7FFF, 0x200_0000 >> i).to_u32()
 }
 
 /// Matrix at `mx` times a vector, plus the translation at `tr` (32 for none).
-@overflow(wrap) @inline(always)
-fn mul(mut m: M, mx: u32, x: i64, y: i64, z: i64, tr: u32, sf: i64, lm: i64) {
+@overflow(wrap)
+@inline(always)
+priv fn Gte.transform(mut gte: Gte, mx: u32, x: i64, y: i64, z: i64, tr: u32, sf: i64, lm: i64) {
     for i in 0..3u32 {
-        let t: i64 = if tr < 32 { m.c.gc[(tr + i) & 31].to_i32().to_i64() << 12 } else { 0 }
-        mac(mut m, i + 1, t + gh(m, mx, i * 3) * x + gh(m, mx, i * 3 + 1) * y + gh(m, mx, i * 3 + 2) * z, sf, lm)
+        let t: i64 = if tr < 32 { gte.control[(tr + i) & 31].to_i32().to_i64() << 12 } else { 0 }
+        gte.set_mac(i + 1, t + gte.half(mx, i * 3) * x + gte.half(mx, i * 3 + 1) * y + gte.half(mx, i * 3 + 2) * z, sf, lm)
     }
 }
 
-@overflow(wrap) @inline(always)
-fn vec(m: M, n: u32) -> (i64, i64, i64) {
-    let xy = m.c.gd[(n * 2) & 31]
-    (xy.to_i16().to_i64(), (xy >> 16).to_i16().to_i64(), m.c.gd[(n * 2 + 1) & 31].to_i16().to_i64())
+@overflow(wrap)
+@inline(always)
+priv fn Gte.vector(gte: Gte, n: u32) -> (i64, i64, i64) {
+    let xy = gte.data[(n * 2) & 31]
+    (xy.to_i16().to_i64(), (xy >> 16).to_i16().to_i64(), gte.data[(n * 2 + 1) & 31].to_i16().to_i64())
+}
+
+priv fn Gte.set_mac0(mut gte: Gte, v: i64) {
+    if v > 0x7FFF_FFFF { gte.control[31] |= 0x1_0000 }
+    if v < -0x8000_0000 { gte.control[31] |= 0x8000 }
+    gte.data[24] = v.to_u32()
 }
 
 @overflow(wrap)
-fn mac0(mut m: M, v: i64) {
-    if v > 0x7FFF_FFFF { m.c.gc[31] |= 0x1_0000 }
-    if v < -0x8000_0000 { m.c.gc[31] |= 0x8000 }
-    m.c.gd[24] = v.to_u32()
-}
-
-@overflow(wrap)
-fn project(mut m: M, n: u32, sf: i64, lm: i64, last: bool) {
-    let (x, y, z) = vec(m, n)
-    let deep = (m.c.gc[7].to_i32().to_i64() << 12) + gh(m, 0, 6) * x + gh(m, 0, 7) * y + gh(m, 0, 8) * z
-    let before = m.c.gc[31]
-    mul(mut m, 0, x, y, z, 5, sf, lm)
+priv fn Gte.project(mut gte: Gte, n: u32, sf: i64, lm: i64, last: bool) {
+    let (x, y, z) = gte.vector(n)
+    let deep = (gte.control[7].to_i32().to_i64() << 12) + gte.half(0, 6) * x + gte.half(0, 7) * y + gte.half(0, 8) * z
+    let before = gte.control[31]
+    gte.transform(0, x, y, z, 5, sf, lm)
     // Here the third flag goes by the depth itself, whatever the shift.
-    m.c.gc[31] = (m.c.gc[31] & ~0x40_0000) | (before & 0x40_0000)
-    let _ = sat(mut m, deep >> 12, -0x8000, 0x7FFF, 0x40_0000)
-    let sz = sat(mut m, deep >> 12, 0, 0xFFFF, 0x4_0000)
-    m.c.gd[16] = m.c.gd[17]
-    m.c.gd[17] = m.c.gd[18]
-    m.c.gd[18] = m.c.gd[19]
-    m.c.gd[19] = sz.to_u32()
-    let h = (m.c.gc[26] & 0xFFFF).to_i64()
+    gte.control[31] = (gte.control[31] & ~0x40_0000) | (before & 0x40_0000)
+    let _ = gte.saturate(deep >> 12, -0x8000, 0x7FFF, 0x40_0000)
+    let sz = gte.saturate(deep >> 12, 0, 0xFFFF, 0x4_0000)
+    gte.data[16] = gte.data[17]
+    gte.data[17] = gte.data[18]
+    gte.data[18] = gte.data[19]
+    gte.data[19] = sz.to_u32()
+    let h = (gte.control[26] & 0xFFFF).to_i64()
     let q: i64 = 0x1_FFFF
     if h < sz * 2 {
         // The console's own approximation of h / sz.
@@ -74,194 +86,193 @@ fn project(mut m: M, n: u32, sf: i64, lm: i64, last: bool) {
         let u = std.num.max((0x4_0000 / ((d + 0x40) >> 7) + 1) / 2, 0x101)
         let e = (0x200_0080 - d * u) >> 8
         q = std.num.min(((h << k.to_i64()) * ((0x80 + e * u) >> 8).to_i64() + 0x8000) >> 16, 0x1_FFFF)
-    } else { m.c.gc[31] |= 0x2_0000 }
-    let sx = q * gir(m, 1) + m.c.gc[24].to_i32().to_i64()
-    let sy = q * gir(m, 2) + m.c.gc[25].to_i32().to_i64()
-    mac0(mut m, sx)
-    mac0(mut m, sy)
-    let px = sat(mut m, sx >> 16, -1024, 1023, 0x4000)
-    let py = sat(mut m, sy >> 16, -1024, 1023, 0x2000)
-    m.c.gd[12] = m.c.gd[13]
-    m.c.gd[13] = m.c.gd[14]
-    m.c.gd[14] = (px.to_u32() & 0xFFFF) | (py.to_u32() << 16)
+    } else { gte.control[31] |= 0x2_0000 }
+    let sx = q * gte.ir(1) + gte.control[24].to_i32().to_i64()
+    let sy = q * gte.ir(2) + gte.control[25].to_i32().to_i64()
+    gte.set_mac0(sx)
+    gte.set_mac0(sy)
+    let px = gte.saturate(sx >> 16, -1024, 1023, 0x4000)
+    let py = gte.saturate(sy >> 16, -1024, 1023, 0x2000)
+    gte.data[12] = gte.data[13]
+    gte.data[13] = gte.data[14]
+    gte.data[14] = (px.to_u32() & 0xFFFF) | (py.to_u32() << 16)
     if last {
-        let c = q * m.c.gc[27].to_i16().to_i64() + m.c.gc[28].to_i32().to_i64()
-        mac0(mut m, c)
-        m.c.gd[8] = sat(mut m, c >> 12, 0, 0x1000, 0x1000).to_u32()
+        let c = q * gte.control[27].to_i16().to_i64() + gte.control[28].to_i32().to_i64()
+        gte.set_mac0(c)
+        gte.data[8] = gte.saturate(c >> 12, 0, 0x1000, 0x1000).to_u32()
     }
 }
 
 /// Push MAC1 to MAC3 as a colour.
 @overflow(wrap)
-fn colour(mut m: M) {
-    let c = m.c.gd[6] & 0xFF00_0000
+priv fn Gte.push_colour(mut gte: Gte) {
+    let c = gte.data[6] & 0xFF00_0000
     for i in 0..3u32 {
-        let v = sat(mut m, m.c.gd[25 + i].to_i32().to_i64() >> 4, 0, 255, 0x20_0000 >> i)
+        let v = gte.saturate(gte.data[25 + i].to_i32().to_i64() >> 4, 0, 255, 0x20_0000 >> i)
         c |= v.to_u32() << (i * 8)
     }
-    m.c.gd[20] = m.c.gd[21]
-    m.c.gd[21] = m.c.gd[22]
-    m.c.gd[22] = c
+    gte.data[20] = gte.data[21]
+    gte.data[21] = gte.data[22]
+    gte.data[22] = c
 }
 
 /// Blend a colour towards the far colour by IR0.
 @overflow(wrap)
-fn fog(mut m: M, c: [i64; 3], sf: i64, lm: i64) {
-    let k = gir(m, 0)
+priv fn Gte.fog(mut gte: Gte, c: [i64; 3], sf: i64, lm: i64) {
+    let k = gte.ir(0)
     for i in 0..3u32 {
-        let far = m.c.gc[21 + i].to_i32().to_i64() << 12
-        let d = sat(mut m, ((far - c[i]) >> sf).to_i32().to_i64(), -0x8000, 0x7FFF, 0x100_0000 >> i)
-        mac(mut m, i + 1, d * k + c[i], sf, lm)
+        let far = gte.control[21 + i].to_i32().to_i64() << 12
+        let d = gte.saturate(((far - c[i]) >> sf).to_i32().to_i64(), -0x8000, 0x7FFF, 0x100_0000 >> i)
+        gte.set_mac(i + 1, d * k + c[i], sf, lm)
     }
-    colour(mut m)
+    gte.push_colour()
 }
 
 /// The colour register times IR1 to IR3.
 @overflow(wrap)
-fn tint(m: M) -> [i64; 3] {
+priv fn Gte.tint(gte: Gte) -> [i64; 3] {
     let c: [i64; 3] = [0; 3]
-    for i in 0..3u32 { c[i] = (((m.c.gd[6] >> (i * 8)) & 0xFF).to_i64() * gir(m, i + 1)) << 4 }
+    for i in 0..3u32 { c[i] = (((gte.data[6] >> (i * 8)) & 0xFF).to_i64() * gte.ir(i + 1)) << 4 }
     c
 }
 
 /// Light one normal: `kind` 0 stops at the light colour, 1 tints it, 2 tints and fogs it.
 @overflow(wrap)
-fn light(mut m: M, n: u32, kind: u32, sf: i64, lm: i64) {
+priv fn Gte.light(mut gte: Gte, n: u32, kind: u32, sf: i64, lm: i64) {
     if n < 3 {
-        let (x, y, z) = vec(m, n)
-        mul(mut m, 8, x, y, z, 32, sf, lm)
+        let (x, y, z) = gte.vector(n)
+        gte.transform(8, x, y, z, 32, sf, lm)
     }
-    let (x, y, z) = (gir(m, 1), gir(m, 2), gir(m, 3))
-    mul(mut m, 16, x, y, z, 13, sf, lm)
+    let (x, y, z) = (gte.ir(1), gte.ir(2), gte.ir(3))
+    gte.transform(16, x, y, z, 13, sf, lm)
     if kind == 0 {
-        colour(mut m)
+        gte.push_colour()
         return
     }
-    let c = tint(m)
-    if kind == 2 { fog(mut m, c, sf, lm) } else {
-        for i in 0..3u32 { mac(mut m, i + 1, c[i], sf, lm) }
-        colour(mut m)
+    let c = gte.tint()
+    if kind == 2 { gte.fog(c, sf, lm) } else {
+        for i in 0..3u32 { gte.set_mac(i + 1, c[i], sf, lm) }
+        gte.push_colour()
     }
 }
 
 @overflow(wrap)
-fn rgb16(c: u32) -> [i64; 3] {
+priv fn wide_rgb(c: u32) -> [i64; 3] {
     [(c & 0xFF).to_i64() << 16, ((c >> 8) & 0xFF).to_i64() << 16, ((c >> 16) & 0xFF).to_i64() << 16]
 }
 
-@overflow(wrap) @inline(never)
-pub fn gte(mut m: M, op: u32) {
-    m.c.gc[31] = 0
+@overflow(wrap)
+@inline(never)
+pub fn Gte.run(mut gte: Gte, op: u32) {
+    gte.control[31] = 0
     let sf: i64 = if (op & 0x8_0000) != 0 { 12 } else { 0 }
     let lm: i64 = if (op & 0x400) != 0 { 0 } else { -0x8000 }
     match op & 63 {
-        0x01 => project(mut m, 0, sf, lm, true)
-        0x30 => { for i in 0..3u32 { project(mut m, i, sf, lm, i == 2) } }
+        0x01 => gte.project(0, sf, lm, true)
+        0x30 => { for i in 0..3u32 { gte.project(i, sf, lm, i == 2) } }
         0x06 => {
-            let a = m.c.gd[12]
-            let b = m.c.gd[13]
-            let c = m.c.gd[14]
+            let a = gte.data[12]
+            let b = gte.data[13]
+            let c = gte.data[14]
             let (ax, ay) = (a.to_i16().to_i64(), (a >> 16).to_i16().to_i64())
             let (bx, by) = (b.to_i16().to_i64(), (b >> 16).to_i16().to_i64())
             let (cx, cy) = (c.to_i16().to_i64(), (c >> 16).to_i16().to_i64())
-            mac0(mut m, ax * by + bx * cy + cx * ay - ax * cy - bx * ay - cx * by)
+            gte.set_mac0(ax * by + bx * cy + cx * ay - ax * cy - bx * ay - cx * by)
         }
         0x0C => {
-            let (x, y, z) = (gir(m, 1), gir(m, 2), gir(m, 3))
-            let (a, b, c) = (gh(m, 0, 0), gh(m, 0, 4), gh(m, 0, 8))
-            mac(mut m, 1, z * b - y * c, sf, lm)
-            mac(mut m, 2, x * c - z * a, sf, lm)
-            mac(mut m, 3, y * a - x * b, sf, lm)
+            let (x, y, z) = (gte.ir(1), gte.ir(2), gte.ir(3))
+            let (a, b, c) = (gte.half(0, 0), gte.half(0, 4), gte.half(0, 8))
+            gte.set_mac(1, z * b - y * c, sf, lm)
+            gte.set_mac(2, x * c - z * a, sf, lm)
+            gte.set_mac(3, y * a - x * b, sf, lm)
         }
         0x12 => {
             let v = (op >> 15) & 3
-            let (x, y, z) = if v < 3 { vec(m, v) } else { (gir(m, 1), gir(m, 2), gir(m, 3)) }
+            let (x, y, z) = if v < 3 { gte.vector(v) } else { (gte.ir(1), gte.ir(2), gte.ir(3)) }
             let tr: u32 = match (op >> 13) & 3 {
                 0 => 5
                 1 => 13
                 2 => 21
                 _ => 32
             }
-            if tr == 21 { mul(mut m, ((op >> 17) & 3) * 8, 0, y, z, 32, sf, lm) }
-            else { mul(mut m, ((op >> 17) & 3) * 8, x, y, z, tr, sf, lm) }
+            if tr == 21 { gte.transform(((op >> 17) & 3) * 8, 0, y, z, 32, sf, lm) }
+            else { gte.transform(((op >> 17) & 3) * 8, x, y, z, tr, sf, lm) }
         }
-        0x10 => fog(mut m, rgb16(m.c.gd[6]), sf, lm)
-        0x2A => { for _ in 0..3u32 { fog(mut m, rgb16(m.c.gd[20]), sf, lm) } }
-        0x29 => fog(mut m, tint(m), sf, lm)
-        0x11 => fog(mut m, [gir(m, 1) << 12, gir(m, 2) << 12, gir(m, 3) << 12], sf, lm)
-        0x1E => light(mut m, 0, 0, sf, lm)
-        0x20 => { for i in 0..3u32 { light(mut m, i, 0, sf, lm) } }
-        0x1B => light(mut m, 0, 1, sf, lm)
-        0x3F => { for i in 0..3u32 { light(mut m, i, 1, sf, lm) } }
-        0x13 => light(mut m, 0, 2, sf, lm)
-        0x16 => { for i in 0..3u32 { light(mut m, i, 2, sf, lm) } }
-        0x1C => light(mut m, 3, 1, sf, lm)
-        0x14 => light(mut m, 3, 2, sf, lm)
-        0x28 => { for i in 1..=3u32 { mac(mut m, i, gir(m, i) * gir(m, i), sf, lm) } }
+        0x10 => gte.fog(wide_rgb(gte.data[6]), sf, lm)
+        0x2A => { for _ in 0..3u32 { gte.fog(wide_rgb(gte.data[20]), sf, lm) } }
+        0x29 => gte.fog(gte.tint(), sf, lm)
+        0x11 => gte.fog([gte.ir(1) << 12, gte.ir(2) << 12, gte.ir(3) << 12], sf, lm)
+        0x1E => gte.light(0, 0, sf, lm)
+        0x20 => { for i in 0..3u32 { gte.light(i, 0, sf, lm) } }
+        0x1B => gte.light(0, 1, sf, lm)
+        0x3F => { for i in 0..3u32 { gte.light(i, 1, sf, lm) } }
+        0x13 => gte.light(0, 2, sf, lm)
+        0x16 => { for i in 0..3u32 { gte.light(i, 2, sf, lm) } }
+        0x1C => gte.light(3, 1, sf, lm)
+        0x14 => gte.light(3, 2, sf, lm)
+        0x28 => { for i in 1..=3u32 { gte.set_mac(i, gte.ir(i) * gte.ir(i), sf, lm) } }
         0x2D | 0x2E => {
-            let s = m.c.gd[17] + m.c.gd[18] + m.c.gd[19]
+            let s = gte.data[17] + gte.data[18] + gte.data[19]
             let four = (op & 63) == 0x2E
-            if four { s += m.c.gd[16] }
-            let v = s.to_i64() * m.c.gc[if four { 30u32 } else { 29 }].to_i16().to_i64()
-            mac0(mut m, v)
-            m.c.gd[7] = sat(mut m, v >> 12, 0, 0xFFFF, 0x4_0000).to_u32()
+            if four { s += gte.data[16] }
+            let v = s.to_i64() * gte.control[if four { 30u32 } else { 29 }].to_i16().to_i64()
+            gte.set_mac0(v)
+            gte.data[7] = gte.saturate(v >> 12, 0, 0xFFFF, 0x4_0000).to_u32()
         }
         0x3D | 0x3E => {
             let add = (op & 63) == 0x3E
             for i in 1..=3u32 {
-                let b: i64 = if add { m.c.gd[24 + i].to_i32().to_i64() << sf } else { 0 }
-                mac(mut m, i, b + gir(m, 0) * gir(m, i), sf, lm)
+                let b: i64 = if add { gte.data[24 + i].to_i32().to_i64() << sf } else { 0 }
+                gte.set_mac(i, b + gte.ir(0) * gte.ir(i), sf, lm)
             }
-            colour(mut m)
+            gte.push_colour()
         }
         _ => {}
     }
-    if (m.c.gc[31] & 0x7F87_E000) != 0 { m.c.gc[31] |= 0x8000_0000 }
+    if (gte.control[31] & 0x7F87_E000) != 0 { gte.control[31] |= 0x8000_0000 }
 }
 
 @overflow(wrap)
-pub fn gte_get(m: M, i: u32) -> u32 {
+pub fn Gte.read_data(gte: Gte, i: u32) -> u32 {
     match i {
-        15 => m.c.gd[14]
+        15 => gte.data[14]
         28 | 29 => {
             let c: u32 = 0
-            for k in 0..3u32 { c |= std.num.clamp(m.c.gd[9 + k].to_i32() >> 7, 0, 31).to_u32() << (k * 5) }
+            for k in 0..3u32 { c |= std.num.clamp(gte.data[9 + k].to_i32() >> 7, 0, 31).to_u32() << (k * 5) }
             c
         }
         31 => {
-            let v = m.c.gd[30]
+            let v = gte.data[30]
             (if (v >> 31) != 0 { ~v } else { v }).leading_zeros()
         }
-        _ => m.c.gd[i & 31]
+        _ => gte.data[i & 31]
     }
 }
 
 @overflow(wrap)
-pub fn gte_set(mut m: M, i: u32, v: u32) {
+pub fn Gte.write_data(mut gte: Gte, i: u32, v: u32) {
     match i {
-        1 | 3 | 5 | 8 | 9 | 10 | 11 => { m.c.gd[i & 31] = v.to_i16().to_u32() }
-        7 | 16 | 17 | 18 | 19 => { m.c.gd[i & 31] = v & 0xFFFF }
+        1 | 3 | 5 | 8 | 9 | 10 | 11 => { gte.data[i & 31] = v.to_i16().to_u32() }
+        7 | 16 | 17 | 18 | 19 => { gte.data[i & 31] = v & 0xFFFF }
         15 => {
-            m.c.gd[12] = m.c.gd[13]
-            m.c.gd[13] = m.c.gd[14]
-            m.c.gd[14] = v
+            gte.data[12] = gte.data[13]
+            gte.data[13] = gte.data[14]
+            gte.data[14] = v
         }
-        28 => { for k in 0..3u32 { m.c.gd[9 + k] = ((v >> (k * 5)) & 31) << 7 } }
-        _ => { m.c.gd[i & 31] = v }
+        28 => { for k in 0..3u32 { gte.data[9 + k] = ((v >> (k * 5)) & 31) << 7 } }
+        _ => { gte.data[i & 31] = v }
     }
 }
 
-@overflow(wrap)
-pub fn gte_cget(m: M, i: u32) -> u32 {
+pub fn Gte.read_control(gte: Gte, i: u32) -> u32 {
     match i {
-        4 | 12 | 20 | 26 | 27 | 29 | 30 => m.c.gc[i & 31].to_i16().to_u32()
-        _ => m.c.gc[i & 31]
+        4 | 12 | 20 | 26 | 27 | 29 | 30 => gte.control[i & 31].to_i16().to_u32()
+        _ => gte.control[i & 31]
     }
 }
 
-@overflow(wrap)
-pub fn gte_cset(mut m: M, i: u32, v: u32) {
-    m.c.gc[i & 31] = if i == 31 {
+pub fn Gte.write_control(mut gte: Gte, i: u32, v: u32) {
+    gte.control[i & 31] = if i == 31 {
         (v & 0x7FFF_F000) | (if (v & 0x7F87_E000) != 0 { 0x8000_0000 } else { 0 })
     } else { v }
 }

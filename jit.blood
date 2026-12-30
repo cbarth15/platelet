@@ -3,11 +3,11 @@
 /// Blocks find each other through a table with an entry for each word of RAM. Whatever has no template
 /// (I/O, GTE commands, exceptions) leaves the block, and the interpreter does that instruction.
 ///
-/// rbx: Core + 128, so that all of `r` is within reach of a one-byte offset. rbp: `tab`. r14: start of the code.
+/// rbx: Cpu + 128, so that all of `r` is within reach of a one-byte offset. rbp: the table. r14: start of the code.
 /// r15d: cycles left. r12d, r13d: what a branch compares, kept across its delay slot.
 namespace platelet
 
-extern service Sys {
+priv extern service Sys {
     /// Only x86 processors have SSE2; any other gets the interpreter.
     fn x86() -> i32 = "SDL_HasSSE2"
     fn protect(at: u64, n: u64, how: i32) -> i32 = "mprotect"
@@ -19,37 +19,81 @@ extern service Sys {
 /// The jump into the machine code written below, and the only use of `std.Unsafe` in Platelet: no compiler can check
 /// code that doesn't exist yet. Each program (main.blood, bench.blood) allows it for the one call that runs the
 /// console, and not while it reads the command line and opens files.
-extern service Jit {
-    @indirect fn enter(code: u64, mut c: Core, @ptr tab: [u32], base: u64, slot: u32) -> u32
+priv extern service Jit {
+    @indirect fn enter(code: u64, mut c: Cpu, @ptr tab: [u32], base: u64, slot: u32) -> u32
 }
 
-@repr(C) @derive(Copy)
-pub struct Block { pub pc: u32, pub n: u32, pub sum: u32 }
-/// The unlikely side of an instruction, placed after its block. `op` 0: only leave.
-@repr(C) @derive(Copy)
-pub struct Cold { pub at: u64, pub back: u64, pub op: u32, pub reg: u32, pub pc: u32, pub n: u32 }
+/// The recompiler's code and what it knows about it.
+@repr(C)
+pub struct Recompiler {
+    pub code: [u8; 4194304]
+    /// Off on a processor that can't run it, or if the user says so.
+    pub enabled: bool
+    /// The address of `code`.
+    pub base: u64
+    /// Where the next byte goes, and where the next block's cold paths go.
+    pub cursor: u64
+    pub cold_cursor: u64
+    /// For each word of RAM, the offset of the code that starts there; then the same for the BIOS.
+    pub table: [u32; 655360]
+    pub blocks: [Block; 16384]
+    pub block_count: u32
+    /// Pages of RAM with recompiled code.
+    pub pages: [bool; 512]
+
+    // The block in progress.
+    pub cold_paths: [ColdPath; 64]
+    pub cold_count: u32
+    /// The PlayStation register whose value is in `eax`, or `NO_REGISTER`.
+    pub eax: u32
+    /// The PlayStation registers whose values are known already, as bits, and those values.
+    pub known: u32
+    pub values: [u32; 32]
+}
+
+/// A block of recompiled code: its first instruction, their number, and their checksum.
+@repr(C)
+@derive(Copy)
+pub struct Block {
+    pub pc: u32
+    pub n: u32
+    pub sum: u32
+}
+
+/// The unlikely side of an instruction, placed after its block: come from the jump at `at`, do `op` in the scratchpad if
+/// the address is there, and go `back`. Otherwise leave, for the interpreter to go on at `pc`. `op` 0: only leave.
+@repr(C)
+@derive(Copy)
+pub struct ColdPath {
+    pub at: u64
+    pub back: u64
+    pub op: u32
+    pub reg: u32
+    pub pc: u32
+    pub n: u32
+}
 
 /// Blocks go in the first part, their unlikely sides in the rest.
-const HOT: u64 = 0x18_0000
-const SIZE: u64 = 0x40_0000
+priv const HOT_SIZE: u64 = 0x18_0000
+priv const CODE_SIZE: u64 = 0x40_0000
 /// Offsets from rbx.
-const HI: u32 = 0
-const LO: u32 = 4
-const PC: u32 = 8
-const AT: u32 = 16
-const BLOCK: u32 = 20
-const GD: u32 = 24
-const GC: u32 = 152
-const SCR: u32 = 280
-const RAM: u32 = 1304
+priv const HI_AT: u32 = 0
+priv const LO_AT: u32 = 4
+priv const PC_AT: u32 = 8
+priv const LOOP_BRANCH_AT: u32 = 16
+priv const LOOP_BLOCK_AT: u32 = 20
+priv const GTE_DATA_AT: u32 = 24
+priv const GTE_CONTROL_AT: u32 = 152
+priv const SCRATCHPAD_AT: u32 = 280
+priv const RAM_AT: u32 = 1304
 /// Fixed code at the start: why a block was left. An empty table entry is 0, "not compiled yet".
-const MISS: u64 = 0
-const TIME: u64 = 20
-const STEP: u64 = 24
-const LOOP: u64 = 31
-const ENTER: u64 = 38
-const NOREG: u32 = 32
-const START: [u8; 74] = [
+priv const EXIT_MISS: u64 = 0
+priv const EXIT_TIME: u64 = 20
+priv const EXIT_STEP: u64 = 24
+priv const EXIT_LOOP: u64 = 31
+priv const ENTER: u64 = 38
+priv const NO_REGISTER: u32 = 32
+priv const START: [u8; 74] = [
     0xB8, 2, 0, 0, 0,
     // out: save r15d, restore registers
     0x44, 0x89, 0x7B, 12, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
@@ -63,203 +107,208 @@ const START: [u8; 74] = [
 ]
 
 @overflow(wrap)
-pub fn jit_start(mut m: M) needs { Sys } {
+pub fn Recompiler.start(mut jit: Recompiler) needs { Sys } {
     if Sys.x86() == 0 { return }
-    m.entry = Sys.address(mut m.code, 0, 0)
-    m.jit = Sys.protect(m.entry, SIZE, 7) == 0
-    bytes(mut m, START)
-    m.cc = HOT
+    jit.base = Sys.address(mut jit.code, 0, 0)
+    jit.enabled = Sys.protect(jit.base, CODE_SIZE, 7) == 0
+    jit.put(START)
+    jit.cold_cursor = HOT_SIZE
 }
 
 /// Byte offset in the table for an address in RAM or ROM.
-@overflow(wrap) @inline(always)
-fn slot(pc: u32) -> u32 { if (pc & 0x1F80_0000) == 0 { pc & 0x1F_FFFC } else { 0x20_0000 | (pc & 0x7_FFFC) } }
+@overflow(wrap)
+@inline(always)
+priv fn table_offset(pc: u32) -> u32 { if (pc & 0x1F80_0000) == 0 { pc & 0x1F_FFFC } else { 0x20_0000 | (pc & 0x7_FFFC) } }
 
 @overflow(wrap)
-fn forget(mut m: M, pc: u32) { m.tab[slot(pc) >> 2] = 0 }
+priv fn Recompiler.forget(mut jit: Recompiler, pc: u32) { jit.table[table_offset(pc) >> 2] = 0 }
 
 /// Run recompiled code until something needs attention.
 @overflow(wrap)
-pub fn recompiled(mut m: M) needs { Jit } {
-    let left = std.num.min(m.next - m.cyc, 0x1000_0000).to_i32()
-    m.c.left = left
+pub fn Machine.run_recompiled(mut m: Machine) needs { Jit } {
+    let left = std.num.min(m.next_event - m.clock, 0x1000_0000).to_i32()
+    m.cpu.cycles_left = left
     let why: u32 = 0
     while true {
-        why = Jit.enter(m.entry + ENTER, mut m.c, m.tab, m.entry, slot(m.c.pc))
+        why = Jit.enter(m.jit.base + ENTER, mut m.cpu, m.jit.table, m.jit.base, table_offset(m.cpu.pc))
         // GTE commands are frequent enough to go straight there and back.
         if why != 1 { break }
-        let op = fetch(m, m.c.pc)
+        let op = m.fetch(m.cpu.pc)
         if (op >> 25) != 0x25 { break }
-        gte(mut m, op)
-        m.c.pc += 4
-        m.c.left -= 2
-        if m.c.left <= 0 { break }
+        m.cpu.gte.run(op)
+        m.cpu.pc += 4
+        m.cpu.cycles_left -= 2
+        if m.cpu.cycles_left <= 0 { break }
     }
-    m.cyc += (left - m.c.left).to_u64()
-    m.npc = m.c.pc + 4
+    m.clock += (left - m.cpu.cycles_left).to_u64()
+    m.cpu.next_pc = m.cpu.pc + 4
     match why {
         0 => {}
-        1 => burst(mut m)
+        1 => m.interpret()
         2 => compile(mut m)
         _ => {
-            m.cyc = idle(mut m, m.c.at, m.c.pc, m.cyc)
-            if m.busy[(m.c.at >> 2) & 63] == m.c.at { forget(mut m, m.c.block) }
+            m.clock = m.skip_idle(m.cpu.loop_branch, m.cpu.pc, m.clock)
+            if m.cpu.busy_loops[(m.cpu.loop_branch >> 2) & 63] == m.cpu.loop_branch { m.jit.forget(m.cpu.loop_block) }
         }
     }
 }
 
 @overflow(wrap)
-fn sum(m: M, pc: u32, n: u32) -> u32 {
+priv fn checksum(m: Machine, pc: u32, n: u32) -> u32 {
     let s: u32 = 0
-    for i in 0..n { s = s * 33 + fetch(m, pc + i * 4) }
+    for i in 0..n { s = s * 33 + m.fetch(pc + i * 4) }
     s
 }
 
 /// Forget the blocks whose instructions have changed.
-@overflow(wrap) @inline(never)
-pub fn jit_check(mut m: M) {
+@overflow(wrap)
+@inline(never)
+pub fn Recompiler.recheck(mut m: Machine) {
     let k: u32 = 0
-    for i in 0..m.blkn {
-        let (pc, n, s) = (m.blk[i].pc, m.blk[i].n, m.blk[i].sum)
-        if sum(m, pc, n) == s {
-            m.blk[k] = Block { pc, n, sum: s }
+    for i in 0..m.jit.block_count {
+        let (pc, n, s) = (m.jit.blocks[i].pc, m.jit.blocks[i].n, m.jit.blocks[i].sum)
+        if checksum(m, pc, n) == s {
+            m.jit.blocks[k] = Block { pc, n, sum: s }
             k += 1
-        } else { forget(mut m, pc) }
+        } else { m.jit.forget(pc) }
     }
-    m.blkn = k
+    m.jit.block_count = k
 }
 
 // ---- writing machine code ----
 
 /// The low `n` bytes of `v`.
-@overflow(wrap) @inline(never)
-fn put_code(mut m: M, v: u32, n: u32) {
+@overflow(wrap)
+@inline(never)
+priv fn Recompiler.put_bytes(mut jit: Recompiler, v: u32, n: u32) {
     for i in 0..n {
-        m.code[m.cn & (SIZE - 1)] = (v >> (i * 8)).to_u8()
-        m.cn += 1
+        jit.code[jit.cursor & (CODE_SIZE - 1)] = (v >> (i * 8)).to_u8()
+        jit.cursor += 1
     }
 }
 
-fn bytes(mut m: M, b: [u8]) { for x in b { put_code(mut m, x.to_u32(), 1) } }
+priv fn Recompiler.put(mut jit: Recompiler, b: [u8]) { for x in b { jit.put_bytes(x.to_u32(), 1) } }
 
 /// Opcode with a register and [rbx + d].
-@overflow(wrap) @inline(never)
-fn mem(mut m: M, op: u32, reg: u32, d: u32) {
-    if reg > 7 { put_code(mut m, 0x44, 1) }
-    put_code(mut m, op, if op > 0xFF { 2 } else { 1 })
-    if d + 128 < 256 { put_code(mut m, 0x43 | ((reg & 7) << 3) | (d << 8), 2) } else {
-        put_code(mut m, 0x83 | ((reg & 7) << 3), 1)
-        put_code(mut m, d, 4)
+@overflow(wrap)
+@inline(never)
+priv fn Recompiler.op_register(mut jit: Recompiler, op: u32, reg: u32, d: u32) {
+    if reg > 7 { jit.put_bytes(0x44, 1) }
+    jit.put_bytes(op, if op > 0xFF { 2 } else { 1 })
+    if d + 128 < 256 { jit.put_bytes(0x43 | ((reg & 7) << 3) | (d << 8), 2) } else {
+        jit.put_bytes(0x83 | ((reg & 7) << 3), 1)
+        jit.put_bytes(d, 4)
     }
 }
 
 /// Opcode with a register and [rbx + index + d]; index is eax or edx.
 @overflow(wrap)
-fn mem_at(mut m: M, op: u32, reg: u32, index: u32, d: u32) {
-    put_code(mut m, op, if op > 0xFF { 2 } else { 1 })
-    put_code(mut m, 0x384 | (reg << 3) | (index << 11), 2)
-    put_code(mut m, d, 4)
+priv fn Recompiler.op_indexed(mut jit: Recompiler, op: u32, reg: u32, index: u32, d: u32) {
+    jit.put_bytes(op, if op > 0xFF { 2 } else { 1 })
+    jit.put_bytes(0x384 | (reg << 3) | (index << 11), 2)
+    jit.put_bytes(d, 4)
 }
 
 /// Offset of a PlayStation register.
-@overflow(wrap) @inline(always)
-fn reg(g: u32) -> u32 { g * 4 - 128 }
-
+@overflow(wrap)
 @inline(always)
-fn has(m: M, g: u32) -> bool { ((m.known >> g) & 1) != 0 }
+priv fn register_offset(g: u32) -> u32 { g * 4 - 128 }
+
+@overflow(wrap)
+@inline(always)
+priv fn Recompiler.is_known(jit: Recompiler, g: u32) -> bool { ((jit.known >> g) & 1) != 0 }
 
 /// Load a PlayStation register into eax, ecx, r12d or r13d.
 @overflow(wrap)
-fn ld(mut m: M, x: u32, g: u32) {
+priv fn Recompiler.load_register(mut jit: Recompiler, x: u32, g: u32) {
     if x == 0 {
-        if m.acc == g { return }
-        m.acc = g
+        if jit.eax == g { return }
+        jit.eax = g
     }
-    if has(m, g) && x < 8 {
-        put_code(mut m, 0xB8 | x, 1)
-        put_code(mut m, m.kv[g & 31], 4)
-    } else { mem(mut m, 0x8B, x, reg(g)) }
+    if jit.is_known(g) && x < 8 {
+        jit.put_bytes(0xB8 | x, 1)
+        jit.put_bytes(jit.values[g & 31], 4)
+    } else { jit.op_register(0x8B, x, register_offset(g)) }
 }
 
 /// eax is the new value of a PlayStation register.
 @overflow(wrap)
-fn st(mut m: M, g: u32) {
-    m.acc = NOREG
+priv fn Recompiler.store_eax(mut jit: Recompiler, g: u32) {
+    jit.eax = NO_REGISTER
     if g != 0 {
-        mem(mut m, 0x89, 0, reg(g))
-        m.acc = g
-        m.known &= ~(1u32 << g)
+        jit.op_register(0x89, 0, register_offset(g))
+        jit.eax = g
+        jit.known &= ~(1u32 << g)
     }
 }
 
 /// A PlayStation register gets a value known now.
 @overflow(wrap)
-fn constant(mut m: M, g: u32, v: u32) {
+priv fn Recompiler.store_known(mut jit: Recompiler, g: u32, v: u32) {
     if g == 0 { return }
-    mem(mut m, 0xC7, 0, reg(g))
-    put_code(mut m, v, 4)
-    if m.acc == g { m.acc = NOREG }
-    m.known |= 1u32 << g
-    m.kv[g & 31] = v
+    jit.op_register(0xC7, 0, register_offset(g))
+    jit.put_bytes(v, 4)
+    if jit.eax == g { jit.eax = NO_REGISTER }
+    jit.known |= 1u32 << g
+    jit.values[g & 31] = v
 }
 
 /// eax op= immediate: 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp.
 @overflow(wrap)
-fn alu(mut m: M, op: u32, v: u32) {
-    put_code(mut m, 0x05 | (op << 3), 1)
-    put_code(mut m, v, 4)
+priv fn Recompiler.op_eax(mut jit: Recompiler, op: u32, v: u32) {
+    jit.put_bytes(0x05 | (op << 3), 1)
+    jit.put_bytes(v, 4)
 }
 
 /// Jump (`op` 0xE9) or branch (0x0F8x, bytes swapped) to an offset in the code; returns where the distance is.
 @overflow(wrap)
-fn go(mut m: M, op: u32, to: u64) -> u64 {
-    put_code(mut m, op, if op > 0xFF { 2 } else { 1 })
-    put_code(mut m, (to - m.cn - 4).to_u32(), 4)
-    m.cn - 4
+priv fn Recompiler.jump_to(mut jit: Recompiler, op: u32, to: u64) -> u64 {
+    jit.put_bytes(op, if op > 0xFF { 2 } else { 1 })
+    jit.put_bytes((to - jit.cursor - 4).to_u32(), 4)
+    jit.cursor - 4
 }
 
 /// Let the jump whose distance is at `at` come here.
 @overflow(wrap)
-fn land(mut m: M, at: u64) {
-    let here = m.cn
-    m.cn = at
-    put_code(mut m, (here - at - 4).to_u32(), 4)
-    m.cn = here
+priv fn Recompiler.land(mut jit: Recompiler, at: u64) {
+    let here = jit.cursor
+    jit.cursor = at
+    jit.put_bytes((here - at - 4).to_u32(), 4)
+    jit.cursor = here
 }
 
-@overflow(wrap)
-fn set_pc(mut m: M, pc: u32) {
-    mem(mut m, 0xC7, 0, PC)
-    put_code(mut m, pc, 4)
+priv fn Recompiler.set_pc(mut jit: Recompiler, pc: u32) {
+    jit.op_register(0xC7, 0, PC_AT)
+    jit.put_bytes(pc, 4)
 }
 
 /// Take the time of `n` instructions.
 @overflow(wrap)
-fn spend(mut m: M, n: u32) { put_code(mut m, 0xEF_8341 | (n << 25), 4) }
+priv fn Recompiler.spend(mut jit: Recompiler, n: u32) { jit.put_bytes(0xEF_8341 | (n << 25), 4) }
 
 /// Leave the block and let the interpreter do the instruction at `pc`.
-fn leave(mut m: M, pc: u32, n: u32) {
-    set_pc(mut m, pc)
-    spend(mut m, n)
-    let _ = go(mut m, 0xE9, STEP)
+priv fn Recompiler.leave(mut jit: Recompiler, pc: u32, n: u32) {
+    jit.set_pc(pc)
+    jit.spend(n)
+    let _ = jit.jump_to(0xE9, EXIT_STEP)
 }
 
 /// Continue at a fixed address after `n` instructions.
 @overflow(wrap)
-fn finish(mut m: M, to: u32, n: u32) {
-    set_pc(mut m, to)
-    spend(mut m, n)
-    go(mut m, 0x8E0F, TIME)
-    put_code(mut m, 0x858B, 2)
-    put_code(mut m, slot(to), 4)
-    bytes(mut m, [0x4C, 0x01, 0xF0, 0xFF, 0xE0])
+priv fn Recompiler.finish(mut jit: Recompiler, to: u32, n: u32) {
+    jit.set_pc(to)
+    jit.spend(n)
+    jit.jump_to(0x8E0F, EXIT_TIME)
+    jit.put_bytes(0x858B, 2)
+    jit.put_bytes(table_offset(to), 4)
+    jit.put([0x4C, 0x01, 0xF0, 0xFF, 0xE0])
 }
 
 // ---- instructions ----
 
 /// Is there a template for this instruction?
 @overflow(wrap)
-fn easy(op: u32) -> bool {
+priv fn has_template(op: u32) -> bool {
     let o = op >> 26
     let g = (op >> 16) & 31
     let odd = g == 15 || g == 28 || g == 29 || g == 31
@@ -277,94 +326,94 @@ fn easy(op: u32) -> bool {
 
 /// The effective address: a fixed place in RAM, or eax checked to be in RAM. `x` holds the other operand.
 @overflow(wrap)
-fn access(mut m: M, op: u32, x: u32, code: u32, pc: u32, n: u32) {
+priv fn Recompiler.access_memory(mut jit: Recompiler, op: u32, x: u32, code: u32, pc: u32, n: u32) {
     let rs = (op >> 21) & 31
     let imm = op.to_i16().to_u32()
-    if has(m, rs) {
-        let a = m.kv[rs] + imm
+    if jit.is_known(rs) {
+        let a = jit.values[rs] + imm
         if (a & 0x1F80_0000) == 0 {
-            mem(mut m, code, x, RAM + (a & 0x1F_FFFF))
+            jit.op_register(code, x, RAM_AT + (a & 0x1F_FFFF))
             return
         }
     }
-    ld(mut m, 0, rs)
-    m.acc = NOREG
-    if imm != 0 { alu(mut m, 0, imm) }
-    put_code(mut m, 0xA9, 1)
-    put_code(mut m, 0x1F80_0000, 4)
-    let at = go(mut m, 0x850F, 0)
-    alu(mut m, 4, 0x1F_FFFF)
-    mem_at(mut m, code, x, 0, RAM)
-    unlikely(mut m, Cold { at, back: m.cn, op: code, reg: x, pc, n })
+    jit.load_register(0, rs)
+    jit.eax = NO_REGISTER
+    if imm != 0 { jit.op_eax(0, imm) }
+    jit.put_bytes(0xA9, 1)
+    jit.put_bytes(0x1F80_0000, 4)
+    let at = jit.jump_to(0x850F, 0)
+    jit.op_eax(4, 0x1F_FFFF)
+    jit.op_indexed(code, x, 0, RAM_AT)
+    jit.add_cold_path(ColdPath { at, back: jit.cursor, op: code, reg: x, pc, n })
 }
 
 @overflow(wrap)
-fn unlikely(mut m: M, c: Cold) {
-    m.cold[m.coldn & 63] = c
-    m.coldn += 1
+priv fn Recompiler.add_cold_path(mut jit: Recompiler, c: ColdPath) {
+    jit.cold_paths[jit.cold_count & 63] = c
+    jit.cold_count += 1
 }
 
 /// `eax` to a GTE data register, in the form the GTE keeps it.
 @overflow(wrap)
-fn to_gte(mut m: M, g: u32) {
+priv fn Recompiler.store_gte(mut jit: Recompiler, g: u32) {
     match g {
-        1 | 3 | 5 | 8 | 9 | 10 | 11 => bytes(mut m, [0x0F, 0xBF, 0xC0])
-        7 | 16 | 17 | 18 | 19 => bytes(mut m, [0x0F, 0xB7, 0xC0])
+        1 | 3 | 5 | 8 | 9 | 10 | 11 => jit.put([0x0F, 0xBF, 0xC0])
+        7 | 16 | 17 | 18 | 19 => jit.put([0x0F, 0xB7, 0xC0])
         _ => {}
     }
-    m.acc = NOREG
-    mem(mut m, 0x89, 0, GD + g * 4)
+    jit.eax = NO_REGISTER
+    jit.op_register(0x89, 0, GTE_DATA_AT + g * 4)
 }
 
 /// Translate one instruction that isn't a branch. If it can't go on, the interpreter continues at `pc`, after `n`.
 @overflow(wrap)
-fn emit(mut m: M, op: u32, pc: u32, n: u32) {
+priv fn Recompiler.translate(mut jit: Recompiler, op: u32, pc: u32, n: u32) {
     let rs = (op >> 21) & 31
     let rt = (op >> 16) & 31
-    let rd_ = (op >> 11) & 31
+    let rd = (op >> 11) & 31
     let imm = op.to_i16().to_u32()
     let f = op & 63
     let o = op >> 26
     match (if o == 0 { 64 | f } else { o }) {
         64 | 66 | 67 => {
-            if rd_ == 0 { return }
-            ld(mut m, 0, rt)
-            if ((op >> 6) & 31) != 0 { put_code(mut m, 0xE0C1 | (if f == 0 { 0 } else if f == 2 { 0x800 } else { 0x1800 }) | ((op << 10) & 0x1F_0000), 3) }
-            st(mut m, rd_)
+            if rd == 0 { return }
+            jit.load_register(0, rt)
+            if ((op >> 6) & 31) != 0 { jit.put_bytes(0xE0C1 | (if f == 0 { 0 } else if f == 2 { 0x800 } else { 0x1800 }) | ((op << 10) & 0x1F_0000), 3) }
+            jit.store_eax(rd)
         }
         68 | 70 | 71 => {
-            ld(mut m, 1, rs)
-            ld(mut m, 0, rt)
-            put_code(mut m, 0xE0D3 | (if f == 4 { 0 } else if f == 6 { 0x800 } else { 0x1800 }), 2)
-            st(mut m, rd_)
+            jit.load_register(1, rs)
+            jit.load_register(0, rt)
+            jit.put_bytes(0xE0D3 | (if f == 4 { 0 } else if f == 6 { 0x800 } else { 0x1800 }), 2)
+            jit.store_eax(rd)
         }
         80 | 82 => {
-            mem(mut m, 0x8B, 0, if f == 16 { HI } else { LO })
-            st(mut m, rd_)
+            jit.op_register(0x8B, 0, if f == 16 { HI_AT } else { LO_AT })
+            jit.store_eax(rd)
         }
         81 | 83 => {
-            ld(mut m, 0, rs)
-            mem(mut m, 0x89, 0, if f == 17 { HI } else { LO })
+            jit.load_register(0, rs)
+            jit.op_register(0x89, 0, if f == 17 { HI_AT } else { LO_AT })
         }
         88 | 89 => {
-            ld(mut m, 0, rs)
-            mem(mut m, 0xF7, if f == 24 { 5 } else { 4 }, reg(rt))
-            quotient(mut m)
+            jit.load_register(0, rs)
+            jit.op_register(0xF7, if f == 24 { 5 } else { 4 }, register_offset(rt))
+            jit.store_hi_lo()
         }
         90 | 91 => {
-            ld(mut m, 1, rt)
-            ld(mut m, 0, rs)
+            jit.load_register(1, rt)
+            jit.load_register(0, rs)
             // Dividing by 0 or -1 is left to the interpreter.
-            bytes(mut m, [0x8D, 0x51, 0x01, 0x83, 0xFA, 0x01])
-            let at = go(mut m, 0x860F, 0)
-            unlikely(mut m, Cold { at, back: 0, op: 0, reg: 0, pc, n })
-            if f == 26 { bytes(mut m, [0x99, 0xF7, 0xF9]) } else { bytes(mut m, [0x31, 0xD2, 0xF7, 0xF1]) }
-            quotient(mut m)
+            jit.put([0x8D, 0x51, 0x01, 0x83, 0xFA, 0x01])
+            let at = jit.jump_to(0x860F, 0)
+            jit.add_cold_path(ColdPath { at, back: 0, op: 0, reg: 0, pc, n })
+            if f == 26 { jit.put([0x99, 0xF7, 0xF9]) } else { jit.put([0x31, 0xD2, 0xF7, 0xF1]) }
+            jit.store_hi_lo()
         }
         96 | 97 | 98 | 99 | 100 | 101 | 102 | 103 | 106 | 107 => {
-            if rd_ == 0 { return }
-            let (a, b) = if f != 34 && f != 35 && f < 40 && (rs == 0 || m.acc == rt) { (rt, rs) } else { (rs, rt) }
-            ld(mut m, 0, a)
+            if rd == 0 { return }
+            let (a, b) = if f != 34 && f != 35 && f < 40 && (rs == 0 || jit.eax == rt) { (rt, rs) } else { (rs, rt) }
+            jit.load_register(0, a)
             if b != 0 || f > 39 {
                 let code: u32 = match f {
                     32 | 33 => 0x03
@@ -374,50 +423,50 @@ fn emit(mut m: M, op: u32, pc: u32, n: u32) {
                     42 | 43 => 0x3B
                     _ => 0x0B
                 }
-                mem(mut m, code, 0, reg(b))
-            } else if f == 36 { alu(mut m, 4, 0) }
-            if f == 39 { put_code(mut m, 0xD0F7, 2) }
-            if f > 39 { flag(mut m, f == 42) }
-            st(mut m, rd_)
+                jit.op_register(code, 0, register_offset(b))
+            } else if f == 36 { jit.op_eax(4, 0) }
+            if f == 39 { jit.put_bytes(0xD0F7, 2) }
+            if f > 39 { jit.set_less(f == 42) }
+            jit.store_eax(rd)
         }
         8 | 9 => {
-            if has(m, rs) { constant(mut m, rt, m.kv[rs] + imm) } else {
-                ld(mut m, 0, rs)
-                if imm != 0 { alu(mut m, 0, imm) }
-                st(mut m, rt)
+            if jit.is_known(rs) { jit.store_known(rt, jit.values[rs] + imm) } else {
+                jit.load_register(0, rs)
+                if imm != 0 { jit.op_eax(0, imm) }
+                jit.store_eax(rt)
             }
         }
         10 | 11 => {
-            ld(mut m, 0, rs)
-            alu(mut m, 7, imm)
-            flag(mut m, o == 10)
-            st(mut m, rt)
+            jit.load_register(0, rs)
+            jit.op_eax(7, imm)
+            jit.set_less(o == 10)
+            jit.store_eax(rt)
         }
         12 | 13 | 14 => {
-            if o == 13 && has(m, rs) { constant(mut m, rt, m.kv[rs] | (op & 0xFFFF)) } else {
-                ld(mut m, 0, rs)
-                alu(mut m, if o == 12 { 4 } else if o == 13 { 1 } else { 6 }, op & 0xFFFF)
-                st(mut m, rt)
+            if o == 13 && jit.is_known(rs) { jit.store_known(rt, jit.values[rs] | (op & 0xFFFF)) } else {
+                jit.load_register(0, rs)
+                jit.op_eax(if o == 12 { 4 } else if o == 13 { 1 } else { 6 }, op & 0xFFFF)
+                jit.store_eax(rt)
             }
         }
-        15 => constant(mut m, rt, op << 16)
+        15 => jit.store_known(rt, op << 16)
         18 => match rs {
             0 => {
-                mem(mut m, 0x8B, 0, GD + rd_ * 4)
-                st(mut m, rt)
+                jit.op_register(0x8B, 0, GTE_DATA_AT + rd * 4)
+                jit.store_eax(rt)
             }
             2 => {
-                let short = rd_ == 4 || rd_ == 12 || rd_ == 20 || rd_ == 26 || rd_ == 27 || rd_ == 29 || rd_ == 30
-                mem(mut m, if short { 0xBF0F } else { 0x8B }, 0, GC + rd_ * 4)
-                st(mut m, rt)
+                let short = rd == 4 || rd == 12 || rd == 20 || rd == 26 || rd == 27 || rd == 29 || rd == 30
+                jit.op_register(if short { 0xBF0F } else { 0x8B }, 0, GTE_CONTROL_AT + rd * 4)
+                jit.store_eax(rt)
             }
             4 => {
-                ld(mut m, 0, rt)
-                to_gte(mut m, rd_)
+                jit.load_register(0, rt)
+                jit.store_gte(rd)
             }
             _ => {
-                ld(mut m, 0, rt)
-                mem(mut m, 0x89, 0, GC + rd_ * 4)
+                jit.load_register(0, rt)
+                jit.op_register(0x89, 0, GTE_CONTROL_AT + rd * 4)
             }
         }
         32 | 33 | 35 | 36 | 37 | 50 => {
@@ -428,135 +477,136 @@ fn emit(mut m: M, op: u32, pc: u32, n: u32) {
                 37 => 0xB70F
                 _ => 0x8B
             }
-            access(mut m, op, 0, code, pc, n)
-            if o == 50 { to_gte(mut m, rt) } else { st(mut m, rt) }
+            jit.access_memory(op, 0, code, pc, n)
+            if o == 50 { jit.store_gte(rt) } else { jit.store_eax(rt) }
         }
         _ => {
-            if o == 58 { mem(mut m, 0x8B, 1, GD + rt * 4) } else if m.acc == rt { put_code(mut m, 0xC189, 2) } else { ld(mut m, 1, rt) }
-            access(mut m, op, 1, if o == 40 { 0x88 } else if o == 41 { 0x8966 } else { 0x89 }, pc, n)
+            if o == 58 { jit.op_register(0x8B, 1, GTE_DATA_AT + rt * 4) } else if jit.eax == rt { jit.put_bytes(0xC189, 2) } else { jit.load_register(1, rt) }
+            jit.access_memory(op, 1, if o == 40 { 0x88 } else if o == 41 { 0x8966 } else { 0x89 }, pc, n)
         }
     }
 }
 
-fn quotient(mut m: M) {
-    m.acc = NOREG
-    mem(mut m, 0x89, 0, LO)
-    mem(mut m, 0x89, 2, HI)
+priv fn Recompiler.store_hi_lo(mut jit: Recompiler) {
+    jit.eax = NO_REGISTER
+    jit.op_register(0x89, 0, LO_AT)
+    jit.op_register(0x89, 2, HI_AT)
 }
 
 /// eax = 1 if the last comparison said "less".
-fn flag(mut m: M, signed: bool) { bytes(mut m, [0x0F, if signed { 0x9C } else { 0x92 }, 0xC0, 0x0F, 0xB6, 0xC0]) }
+priv fn Recompiler.set_less(mut jit: Recompiler, signed: bool) { jit.put([0x0F, if signed { 0x9C } else { 0x92 }, 0xC0, 0x0F, 0xB6, 0xC0]) }
 
 /// Translate a branch and its delay slot, after `n` instructions of the block that starts at `from`.
 @overflow(wrap)
-fn branch(mut m: M, op: u32, pc: u32, n: u32, from: u32) {
+priv fn translate_branch(mut m: Machine, op: u32, pc: u32, n: u32, from: u32) {
     let rs = (op >> 21) & 31
     let rt = (op >> 16) & 31
     let o = op >> 26
-    let next = fetch(m, pc + 4)
+    let next = m.fetch(pc + 4)
     let to = if o == 2 || o == 3 { ((pc + 4) & 0xF000_0000) | ((op & 0x3FF_FFFF) << 2) } else { pc + 4 + (op.to_i16().to_u32() << 2) }
-    if o != 2 && o != 3 { mem(mut m, 0x8B, 12, reg(rs)) }
-    if o == 4 || o == 5 { mem(mut m, 0x8B, 13, reg(rt)) }
-    if o == 0 && (op & 1) != 0 { constant(mut m, (op >> 11) & 31, pc + 8) }
-    if o == 3 || (o == 1 && (rt & 0x1E) == 0x10) { constant(mut m, 31, pc + 8) }
+    if o != 2 && o != 3 { m.jit.op_register(0x8B, 12, register_offset(rs)) }
+    if o == 4 || o == 5 { m.jit.op_register(0x8B, 13, register_offset(rt)) }
+    if o == 0 && (op & 1) != 0 { m.jit.store_known((op >> 11) & 31, pc + 8) }
+    if o == 3 || (o == 1 && (rt & 0x1E) == 0x10) { m.jit.store_known(31, pc + 8) }
     // If the delay slot can't finish, the interpreter starts again from the branch.
-    emit(mut m, next, pc, n)
+    m.jit.translate(next, pc, n)
     let all = n + 2
     if o == 0 {
-        mem(mut m, 0x89, 12, PC)
-        spend(mut m, all)
-        go(mut m, 0x8E0F, TIME)
-        bytes(mut m, [0x41, 0xF7, 0xC4, 0, 0, 0x80, 0x1F])
-        go(mut m, 0x850F, TIME)
-        bytes(mut m, [0x44, 0x89, 0xE0, 0x25, 0xFC, 0xFF, 0x1F, 0, 0x8B, 0x44, 0x05, 0, 0x4C, 0x01, 0xF0, 0xFF, 0xE0])
+        m.jit.op_register(0x89, 12, PC_AT)
+        m.jit.spend(all)
+        m.jit.jump_to(0x8E0F, EXIT_TIME)
+        m.jit.put([0x41, 0xF7, 0xC4, 0, 0, 0x80, 0x1F])
+        m.jit.jump_to(0x850F, EXIT_TIME)
+        m.jit.put([0x44, 0x89, 0xE0, 0x25, 0xFC, 0xFF, 0x1F, 0, 0x8B, 0x44, 0x05, 0, 0x4C, 0x01, 0xF0, 0xFF, 0xE0])
         return
     }
     if o != 2 && o != 3 && !(o == 4 && rs == rt) {
-        if o < 6 && o != 1 { bytes(mut m, [0x45, 0x39, 0xEC]) } else { bytes(mut m, [0x45, 0x85, 0xE4]) }
-        let at = go(mut m, match o {
+        if o < 6 && o != 1 { m.jit.put([0x45, 0x39, 0xEC]) } else { m.jit.put([0x45, 0x85, 0xE4]) }
+        let at = m.jit.jump_to(match o {
             1 => if (rt & 1) != 0 { 0x890F } else { 0x880F }
             4 => 0x840F
             5 => 0x850F
             6 => 0x8E0F
             _ => 0x8F0F
         }, 0)
-        finish(mut m, pc + 8, all)
-        land(mut m, at)
+        m.jit.finish(pc + 8, all)
+        m.jit.land(at)
     }
-    if pc - to < 128 && m.busy[(pc >> 2) & 63] != pc {
+    if pc - to < 128 && m.cpu.busy_loops[(pc >> 2) & 63] != pc {
         // Perhaps a waiting loop: have it looked at.
-        mem(mut m, 0xC7, 0, AT)
-        put_code(mut m, pc, 4)
-        mem(mut m, 0xC7, 0, BLOCK)
-        put_code(mut m, from, 4)
-        set_pc(mut m, to)
-        spend(mut m, all)
-        let _ = go(mut m, 0xE9, LOOP)
-    } else { finish(mut m, to, all) }
+        m.jit.op_register(0xC7, 0, LOOP_BRANCH_AT)
+        m.jit.put_bytes(pc, 4)
+        m.jit.op_register(0xC7, 0, LOOP_BLOCK_AT)
+        m.jit.put_bytes(from, 4)
+        m.jit.set_pc(to)
+        m.jit.spend(all)
+        let _ = m.jit.jump_to(0xE9, EXIT_LOOP)
+    } else { m.jit.finish(to, all) }
 }
 
-@overflow(wrap) @inline(never)
-fn compile(mut m: M) {
-    if m.cn > HOT - 0x4000 || m.cc > SIZE - 0x4000 || m.blkn == 16384 {
-        for i in 0..655360u32 { m.tab[i] = 0 }
-        m.blkn = 0
-        m.cn = START.len()
-        m.cc = HOT
+@overflow(wrap)
+@inline(never)
+priv fn compile(mut m: Machine) {
+    if m.jit.cursor > HOT_SIZE - 0x4000 || m.jit.cold_cursor > CODE_SIZE - 0x4000 || m.jit.block_count == 16384 {
+        for i in 0..655360u32 { m.jit.table[i] = 0 }
+        m.jit.block_count = 0
+        m.jit.cursor = START.len()
+        m.jit.cold_cursor = HOT_SIZE
     }
-    m.cn = (m.cn + 15) & ~15
-    let start = m.cn
-    let from = m.c.pc
-    m.acc = NOREG
-    m.known = 1
-    m.coldn = 0
+    m.jit.cursor = (m.jit.cursor + 15) & ~15
+    let start = m.jit.cursor
+    let from = m.cpu.pc
+    m.jit.eax = NO_REGISTER
+    m.jit.known = 1
+    m.jit.cold_count = 0
     // Code that was replaced without a flush is nearly always caught by its first word.
-    if slot(from) < 0x20_0000 {
-        mem(mut m, 0x81, 7, RAM + slot(from))
-        put_code(mut m, ram32(m, from), 4)
-        let _ = go(mut m, 0x850F, MISS)
+    if table_offset(from) < 0x20_0000 {
+        m.jit.op_register(0x81, 7, RAM_AT + table_offset(from))
+        m.jit.put_bytes(m.read_ram(from), 4)
+        let _ = m.jit.jump_to(0x850F, EXIT_MISS)
     }
     let pc = from
     let n: u32 = 0
     while true {
-        let op = fetch(m, pc)
+        let op = m.fetch(pc)
         let o = op >> 26
         if (o > 0 && o < 8) || (op & 0xFC00_003E) == 8 {
-            if easy(fetch(m, pc + 4)) { branch(mut m, op, pc, n, from) } else { leave(mut m, pc, n) }
+            if has_template(m.fetch(pc + 4)) { translate_branch(mut m, op, pc, n, from) } else { m.jit.leave(pc, n) }
             break
         }
-        if !easy(op) {
-            leave(mut m, pc, n)
+        if !has_template(op) {
+            m.jit.leave(pc, n)
             break
         }
-        emit(mut m, op, pc, n)
+        m.jit.translate(op, pc, n)
         pc += 4
         n += 1
         if n == 48 {
-            finish(mut m, pc, n)
+            m.jit.finish(pc, n)
             break
         }
     }
-    let end = m.cn
-    m.cn = m.cc
-    for i in 0..m.coldn {
-        let c = m.cold[i]
-        land(mut m, c.at)
+    let end = m.jit.cursor
+    m.jit.cursor = m.jit.cold_cursor
+    for i in 0..m.jit.cold_count {
+        let c = m.jit.cold_paths[i]
+        m.jit.land(c.at)
         if c.op != 0 {
             // The scratchpad?
-            bytes(mut m, [0x8D, 0x90, 0, 0, 0x80, 0xE0, 0x81, 0xFA, 0, 4, 0, 0])
-            let no = go(mut m, 0x830F, 0)
-            mem_at(mut m, c.op, c.reg, 2, SCR)
-            go(mut m, 0xE9, c.back)
-            land(mut m, no)
+            m.jit.put([0x8D, 0x90, 0, 0, 0x80, 0xE0, 0x81, 0xFA, 0, 4, 0, 0])
+            let no = m.jit.jump_to(0x830F, 0)
+            m.jit.op_indexed(c.op, c.reg, 2, SCRATCHPAD_AT)
+            m.jit.jump_to(0xE9, c.back)
+            m.jit.land(no)
         }
-        leave(mut m, c.pc, c.n)
+        m.jit.leave(c.pc, c.n)
     }
-    m.cc = m.cn
-    m.cn = end
+    m.jit.cold_cursor = m.jit.cursor
+    m.jit.cursor = end
     let words = n + 2
-    m.tab[slot(from) >> 2] = start.to_u32()
-    m.blk[m.blkn] = Block { pc: from, n: words, sum: sum(m, from, words) }
-    m.blkn += 1
-    m.page[(from >> 12) & 511] = true
-    m.page[(pc >> 12) & 511] = true
+    m.jit.table[table_offset(from) >> 2] = start.to_u32()
+    m.jit.blocks[m.jit.block_count] = Block { pc: from, n: words, sum: checksum(m, from, words) }
+    m.jit.block_count += 1
+    m.jit.pages[(from >> 12) & 511] = true
+    m.jit.pages[(pc >> 12) & 511] = true
 }

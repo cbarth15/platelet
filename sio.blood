@@ -1,93 +1,117 @@
 /// The controller port: one digital pad and one memory card, both in slot 1.
 namespace platelet
 
-pub fn sio_stat(m: M) -> u32 {
-    5 | (if m.jhas { 2 } else { 0 }) | (if m.jirq { 0x200 } else { 0 })
+@repr(C)
+pub struct Sio {
+    /// The pad's buttons as bits, 0 for pressed. Set by the front end.
+    pub buttons: u32
+    pub control: u32
+    pub mode: u32
+    pub baud: u32
+    pub received: u32
+    pub has_received: bool
+    pub irq: bool
+    /// Who the console talks to, and how many bytes they have exchanged.
+    pub device: u32
+    pub step: u32
+
+    pub card: [u8; 131072]
+    /// The front end has something to save.
+    pub card_changed: bool
+    pub card_command: u32
+    pub card_address: u32
+    pub card_checksum: u32
+    /// 8 until the first write to a new card.
+    pub card_flag: u32
 }
 
-pub fn sio_rx(mut m: M) -> u32 {
-    m.jhas = false
-    m.jrx
+pub fn Sio.status(sio: Sio) -> u32 {
+    5 | (if sio.has_received { 2 } else { 0 }) | (if sio.irq { 0x200 } else { 0 })
 }
 
-pub fn sio_ctl(mut m: M, v: u32) {
-    m.jctl = v & 0xFFEF
-    if (v & 0x10) != 0 { m.jirq = false }
+pub fn Sio.read(mut sio: Sio) -> u32 {
+    sio.has_received = false
+    sio.received
+}
+
+pub fn Sio.control(mut sio: Sio, v: u32) {
+    sio.control = v & 0xFFEF
+    if (v & 0x10) != 0 { sio.irq = false }
     if (v & 0x40) != 0 {
-        m.jctl = 0
-        m.jirq = false
+        sio.control = 0
+        sio.irq = false
     }
-    if (m.jctl & 2) == 0 { m.jn = 0 }
+    if (sio.control & 2) == 0 { sio.step = 0 }
 }
 
 @overflow(wrap)
-pub fn sio_tx(mut m: M, b: u32) {
-    m.jhas = true
-    m.jrx = 0xFF
-    if (m.jctl & 0x2002) != 2 { return }
-    let n = m.jn
-    m.jn += 1
-    if n == 0 { m.jdev = b }
-    let ack = if m.jdev == 1 { pad_byte(mut m, n) } else if m.jdev == 0x81 { card_byte(mut m, n, b) } else { false }
-    if ack && (m.jctl & 0x1000) != 0 { at(mut m, EV_SIO, 500) }
+pub fn Sio.write(mut m: Machine, b: u32) {
+    m.sio.has_received = true
+    m.sio.received = 0xFF
+    if (m.sio.control & 0x2002) != 2 { return }
+    let n = m.sio.step
+    m.sio.step += 1
+    if n == 0 { m.sio.device = b }
+    let ack = if m.sio.device == 1 { pad_byte(mut m, n) } else if m.sio.device == 0x81 { card_byte(mut m, n, b) } else { false }
+    if ack && (m.sio.control & 0x1000) != 0 { m.schedule(EVENT_SIO, 500) }
 }
 
-fn pad_byte(mut m: M, n: u32) -> bool {
-    m.jrx = match n {
+priv fn pad_byte(mut m: Machine, n: u32) -> bool {
+    m.sio.received = match n {
         1 => 0x41
         2 => 0x5A
-        3 => m.pad & 0xFF
-        4 => m.pad >> 8
+        3 => m.sio.buttons & 0xFF
+        4 => m.sio.buttons >> 8
         _ => 0xFF
     }
     n < 4
 }
 
 @overflow(wrap)
-fn card_byte(mut m: M, n: u32, b: u32) -> bool {
+priv fn card_byte(mut m: Machine, n: u32, b: u32) -> bool {
     if n == 0 { return true }
     if n == 1 {
-        m.jcmd = b
-        m.jrx = m.jflag
+        m.sio.card_command = b
+        m.sio.received = m.sio.card_flag
         return b == 0x52 || b == 0x57 || b == 0x53
     }
-    if m.jcmd == 0x53 {
+    if m.sio.card_command == 0x53 {
         let id: [u8; 8] = [0x5A, 0x5D, 0x5C, 0x5D, 4, 0, 0, 0x80]
-        m.jrx = id[(n - 2) & 7].to_u32()
+        m.sio.received = id[(n - 2) & 7].to_u32()
         return n < 9
     }
     match n {
-        2 => { m.jrx = 0x5A }
-        3 => { m.jrx = 0x5D }
+        2 => { m.sio.received = 0x5A }
+        3 => { m.sio.received = 0x5D }
         4 => {
-            m.jadr = (b & 3) << 15
-            m.jchk = b
-            m.jrx = 0
+            m.sio.card_address = (b & 3) << 15
+            m.sio.card_checksum = b
+            m.sio.received = 0
         }
         5 => {
-            m.jadr |= b << 7
-            m.jchk ^= b
-            m.jrx = 0
+            m.sio.card_address |= b << 7
+            m.sio.card_checksum ^= b
+            m.sio.received = 0
         }
         _ => {
-            if m.jcmd == 0x52 {
-                if n < 8 { m.jrx = if n == 6 { 0x5C } else { 0x5D } }
-                else if n < 10 { m.jrx = if n == 8 { m.jadr >> 15 } else { (m.jadr >> 7) & 0xFF } }
+            if m.sio.card_command == 0x52 {
+                if n < 8 { m.sio.received = if n == 6 { 0x5C } else { 0x5D } }
+                else if n < 10 { m.sio.received = if n == 8 { m.sio.card_address >> 15 } else { (m.sio.card_address >> 7) & 0xFF } }
                 else if n < 138 {
-                    m.jrx = m.card[(m.jadr + n - 10) & 0x1_FFFF].to_u32()
-                    m.jchk ^= m.jrx
-                } else if n == 138 { m.jrx = m.jchk } else { m.jrx = 0x47 }
+                    m.sio.received = m.sio.card[(m.sio.card_address + n - 10) & 0x1_FFFF].to_u32()
+                    m.sio.card_checksum ^= m.sio.received
+                } else if n == 138 { m.sio.received = m.sio.card_checksum } else { m.sio.received = 0x47 }
                 return n < 139
             }
             if n < 134 {
-                m.card[(m.jadr + n - 6) & 0x1_FFFF] = b.to_u8()
-                m.jrx = 0
-            } else if n == 134 { m.jrx = 0 }
-            else if n < 137 { m.jrx = if n == 135 { 0x5C } else { 0x5D } }
+                m.sio.card[(m.sio.card_address + n - 6) & 0x1_FFFF] = b.to_u8()
+                m.sio.received = 0
+            } else if n == 134 { m.sio.received = 0 }
+            else if n < 137 { m.sio.received = if n == 135 { 0x5C } else { 0x5D } }
             else {
-                m.jrx = 0x47
-                m.jflag = 0
-                m.dirty = true
+                m.sio.received = 0x47
+                m.sio.card_flag = 0
+                m.sio.card_changed = true
             }
             return n < 137
         }
@@ -97,17 +121,17 @@ fn card_byte(mut m: M, n: u32, b: u32) -> bool {
 
 /// An empty, formatted card.
 @overflow(wrap)
-pub fn card_format(mut m: M) {
-    m.card[0] = 'M'
-    m.card[1] = 'C'
-    m.card[127] = 0x0E
+pub fn Sio.format_card(mut sio: Sio) {
+    sio.card[0] = 'M'
+    sio.card[1] = 'C'
+    sio.card[127] = 0x0E
     for f in 1..36u32 {
         let o = f * 128
-        m.card[(o + 8) & 0x1_FFFF] = 0xFF
-        m.card[(o + 9) & 0x1_FFFF] = 0xFF
+        sio.card[(o + 8) & 0x1_FFFF] = 0xFF
+        sio.card[(o + 9) & 0x1_FFFF] = 0xFF
         if f < 16 {
-            m.card[o & 0x1_FFFF] = 0xA0
-            m.card[(o + 127) & 0x1_FFFF] = 0xA0
-        } else { for k in 0..4u32 { m.card[(o + k) & 0x1_FFFF] = 0xFF } }
+            sio.card[o & 0x1_FFFF] = 0xA0
+            sio.card[(o + 127) & 0x1_FFFF] = 0xA0
+        } else { for k in 0..4u32 { sio.card[(o + k) & 0x1_FFFF] = 0xFF } }
     }
 }

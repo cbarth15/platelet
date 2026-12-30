@@ -8,15 +8,15 @@ namespace platelet
 
 @export("bench_main")
 pub fn bench_main(argc: i32, argv: u64) -> i32 {
-    provide { Sys, Bench } { Bench.go(Sys.map(0, std.mem.size_of<M>(), 3, 0x22, -1, 0), argc, argv) }
+    provide { Sys, Bench } { Bench.go(Sys.map(0, std.mem.size_of<Machine>(), 3, 0x22, -1, 0), argc, argv) }
 }
 
-extern service Bench {
+priv extern service Bench {
     fn go(m: u64, argc: i32, argv: u64) -> i32 = "bench_run"
 }
 
 @overflow(wrap)
-fn digits(b: [u8], mut i: u32, base: u32) -> u32 {
+priv fn digits(b: [u8], mut i: u32, base: u32) -> u32 {
     let v: u32 = 0
     while i < 1023 {
         let c = b[i].to_u32()
@@ -29,7 +29,7 @@ fn digits(b: [u8], mut i: u32, base: u32) -> u32 {
 }
 
 @overflow(wrap)
-fn show(v: u64, text: [u8]) needs { Sdl } {
+priv fn show(v: u64, text: [u8]) needs { Sdl } {
     let b: [u8; 20] = [0; 20]
     let i: u64 = 20
     let x = v
@@ -43,8 +43,9 @@ fn show(v: u64, text: [u8]) needs { Sdl } {
     let _ = Sdl.print(2, text, text.len())
 }
 
-@overflow(wrap) @export("bench_run")
-pub fn bench_run(mut m: M, argc: i32, argv: u64) -> i32 {
+@overflow(wrap)
+@export("bench_run")
+pub fn bench_run(mut m: Machine, argc: i32, argv: u64) -> i32 {
     provide { Sdl, Sys } {
         if argc < 5 || !setup(mut m, argc, argv, 4) { return 1 }
         let a: [u8; 1024] = [0; 1024]
@@ -67,23 +68,23 @@ pub fn bench_run(mut m: M, argc: i32, argv: u64) -> i32 {
         }
         let t0 = Sdl.ticks()
         for _ in 0..limit {
-            m.pad = 0xFFFF
+            m.sio.buttons = 0xFFFF
             let i: u32 = 0
             while press[i & 1023] >= '0' {
                 let f = digits(press, mut i, 10)
                 i += 1
                 let bits = digits(press, mut i, 16)
                 i += 1
-                if m.frames >= f && m.frames < f + 6 { m.pad &= ~bits }
+                if m.gpu.frames >= f && m.gpu.frames < f + 6 { m.sio.buttons &= ~bits }
             }
             // Unsafe only for the recompiler: see `Jit`.
-            provide { std.Unsafe, Jit } { run(mut m) }
-            if save { for k in 0..m.outn * 2 {
-                let v = m.out[k & 8191].to_u16()
+            provide { std.Unsafe, Jit } { m.run_frame() }
+            if save { for k in 0..m.spu.output_len * 2 {
+                let v = m.spu.output[k & 8191].to_u16()
                 let _ = Sdl.write(wav, [v.to_u8(), (v >> 8).to_u8()], 1, 2)
             } }
-            m.outn = 0
-            if m.tty { flush_tty(mut m) }
+            m.spu.output_len = 0
+            if m.tty.enabled { flush_tty(mut m) }
         }
         let us = std.num.max((Sdl.ticks() - t0) / 1000, 1)
         show(limit.to_u64(), " frames in ")
@@ -93,33 +94,33 @@ pub fn bench_run(mut m: M, argc: i32, argv: u64) -> i32 {
             let _ = Sdl.close(wav)
             picture(m, Sdl.open(suffix(out, n, ".ppm"), c"wb"))
             let f = Sdl.open(suffix(out, n, ".vram"), c"wb")
-            for p in m.vram[0..524288] { let _ = Sdl.write(f, [p.to_u8(), (p >> 8).to_u8()], 1, 2) }
+            for p in m.gpu.vram[0..524288] { let _ = Sdl.write(f, [p.to_u8(), (p >> 8).to_u8()], 1, 2) }
             let _ = Sdl.close(f)
         }
         0
     }
 }
 
-fn suffix(b: [u8; 1024], n: u32, end: [u8]) -> [u8; 1024] {
+priv fn suffix(b: [u8; 1024], n: u32, end: [u8]) -> [u8; 1024] {
     let o = b
     for i in 0..end.len().to_u32() { o[(n + i) & 1023] = end[i] }
     o
 }
 
-fn decimal(v: u32, p: u32) -> u8 { (48 + v / p % 10).to_u8() }
+priv fn decimal(v: u32, p: u32) -> u8 { (48 + v / p % 10).to_u8() }
 
 /// The picture as 8-bit RGB.
 @overflow(wrap)
-fn picture(m: M, f: u64) needs { Sdl } {
-    let (at, w, h) = screen(m)
+priv fn picture(m: Machine, f: u64) needs { Sdl } {
+    let (at, w, h) = m.gpu.screen()
     let _ = Sdl.write(f, ['P', '6', 10, decimal(w, 100), decimal(w, 10), decimal(w, 1), ' ', decimal(h, 100), decimal(h, 10), decimal(h, 1), 10, '2', '5', '5', 10], 1, 15)
     for y in 0..h { for x in 0..w {
         let b: [u8; 3] = [0; 3]
-        if m.doff {} else if (m.dmode & 0x10) != 0 {
+        if m.gpu.display_off {} else if (m.gpu.display_mode & 0x10) != 0 {
             let o = at * 2 + y * 2048 + x * 3
-            for k in 0..3u32 { b[k] = (m.vram[((o + k) >> 1) & 0x7_FFFF] >> (((o + k) & 1) * 8).to_u16()).to_u8() }
+            for k in 0..3u32 { b[k] = (m.gpu.vram[((o + k) >> 1) & 0x7_FFFF] >> (((o + k) & 1) * 8).to_u16()).to_u8() }
         } else {
-            let c = m.vram[(at + y * 1024 + x) & 0x7_FFFF].to_u32()
+            let c = m.gpu.vram[(at + y * 1024 + x) & 0x7_FFFF].to_u32()
             for k in 0..3u32 { b[k] = (((c >> (k * 5)) & 31) << 3).to_u8() }
         }
         let _ = Sdl.write(f, b, 1, 3)

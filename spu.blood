@@ -1,51 +1,87 @@
 /// 24 voices, linear interpolation, plus CD sound. No reverb, volume sweeps or capture buffers.
 namespace platelet
 
-const F0: [i32; 8] = [0, 60, 115, 98, 122, 0, 0, 0]
-const F1: [i32; 8] = [0, 0, -52, -55, -60, 0, 0, 0]
+@repr(C)
+pub struct Spu {
+    pub ram: [u8; 524288]
+    pub registers: [u16; 512]
+    pub voices: [Voice; 24]
+    /// Sound is finished up to this time.
+    pub synced_at: u64
+    pub transfer_address: u32
+    /// Voices that reached the end of their sample, as bits.
+    pub ended: u32
+    pub noise: u32
+    pub noise_timer: u32
+    /// Finished sound, 44.1 kHz stereo, taken by the front end each frame.
+    pub output: [i16; 8192]
+    pub output_len: u32
+    /// CD and XA sound on its way here: a ring of 32768 stereo samples.
+    pub cd_audio: [i16; 65536]
+    pub cd_read: u32
+    pub cd_write: u32
+}
+
+@repr(C)
+pub struct Voice {
+    /// The next block of 28 samples, and the one to go to at the end.
+    pub address: u32
+    pub repeat_address: u32
+    /// In the block, in 4096ths of a sample.
+    pub position: u32
+    /// The envelope: how loud, 0 silent, 1 attack, 2 decay, 3 sustain, 4 release, and samples until its next step.
+    pub level: i32
+    pub phase: u32
+    pub wait: u32
+    /// The decoded block from 1 on, after the last sample of the one before.
+    pub samples: [i16; 32]
+}
+
+priv const ADPCM_LAST: [i32; 8] = [0, 60, 115, 98, 122, 0, 0, 0]
+priv const ADPCM_OLDER: [i32; 8] = [0, 0, -52, -55, -60, 0, 0, 0]
 
 @overflow(wrap)
-pub fn spu_rd(m: M, p: u32) -> u32 {
-    if p < 0x180 && (p & 15) == 12 { return m.venv[(p >> 4) % 24].to_u32() & 0xFFFF }
+pub fn Spu.read(m: Machine, p: u32) -> u32 {
+    if p < 0x180 && (p & 15) == 12 { return m.spu.voices[(p >> 4) % 24].level.to_u32() & 0xFFFF }
     match p {
-        0x19C => m.sendx & 0xFFFF
-        0x19E => m.sendx >> 16
-        0x1AE => (m.sreg[0xD5].to_u32() & 0x3F) | (if (m.istat & 0x200) != 0 { 0x40 } else { 0 })
-        _ => m.sreg[(p >> 1) & 511].to_u32()
+        0x19C => m.spu.ended & 0xFFFF
+        0x19E => m.spu.ended >> 16
+        0x1AE => (m.spu.registers[0xD5].to_u32() & 0x3F) | (if (m.irq_status & 0x200) != 0 { 0x40 } else { 0 })
+        _ => m.spu.registers[(p >> 1) & 511].to_u32()
     }
 }
 
 @overflow(wrap)
-pub fn spu_wr(mut m: M, p: u32, v: u32) {
-    spu_run(mut m)
-    m.sreg[(p >> 1) & 511] = v.to_u16()
+pub fn Spu.write(mut m: Machine, p: u32, v: u32) {
+    Spu.run(mut m)
+    m.spu.registers[(p >> 1) & 511] = v.to_u16()
     if p < 0x180 {
-        if (p & 15) == 14 { m.vrep[(p >> 4) % 24] = v << 3 }
+        if (p & 15) == 14 { m.spu.voices[(p >> 4) % 24].repeat_address = v << 3 }
         return
     }
     match p {
         0x188 | 0x18A => { for k in 0..16u32 { if ((v >> k) & 1) != 0 {
             let i = k + (p & 2) * 8
             if i < 24 {
-                m.va[i] = m.sreg[i * 8 + 3].to_u32() << 3
-                m.vpos[i] = 28 << 12
-                m.vph[i] = 1
-                m.venv[i] = 0
-                m.vcnt[i] = 0
-                m.sendx &= ~(1 << i)
-                m.vbuf[i * 32 + 27] = 0
-                m.vbuf[i * 32 + 28] = 0
+                m.spu.voices[i].address = m.spu.registers[i * 8 + 3].to_u32() << 3
+                m.spu.voices[i].position = 28 << 12
+                m.spu.voices[i].phase = 1
+                m.spu.voices[i].level = 0
+                m.spu.voices[i].wait = 0
+                m.spu.ended &= ~(1 << i)
+                m.spu.voices[i].samples[27] = 0
+                m.spu.voices[i].samples[28] = 0
             }
         } } }
         0x18C | 0x18E => { for k in 0..16u32 {
             let i = k + (p & 2) * 8
-            if ((v >> k) & 1) != 0 && i < 24 && m.vph[i] != 0 { m.vph[i] = 4 }
+            if ((v >> k) & 1) != 0 && i < 24 && m.spu.voices[i].phase != 0 { m.spu.voices[i].phase = 4 }
         } }
-        0x1A6 => { m.staddr = v << 3 }
+        0x1A6 => { m.spu.transfer_address = v << 3 }
         0x1A8 => {
-            m.sram[m.staddr & 0x7_FFFF] = v.to_u8()
-            m.sram[(m.staddr + 1) & 0x7_FFFF] = (v >> 8).to_u8()
-            m.staddr += 2
+            m.spu.ram[m.spu.transfer_address & 0x7_FFFF] = v.to_u8()
+            m.spu.ram[(m.spu.transfer_address + 1) & 0x7_FFFF] = (v >> 8).to_u8()
+            m.spu.transfer_address += 2
         }
         _ => {}
     }
@@ -53,40 +89,40 @@ pub fn spu_wr(mut m: M, p: u32, v: u32) {
 
 /// Decode the next 28 samples of a voice. Slot 0 keeps the previous block's last one, to interpolate from.
 @overflow(wrap)
-fn spu_block(mut m: M, i: u32) {
-    let a = m.va[i] & 0x7_FFF0
-    let o = i * 32
-    let head = m.sram[a].to_u32()
-    let flag = m.sram[a | 1].to_u32()
-    if (m.sreg[0xD5] & 0x40) != 0 && ((m.sreg[0xD2].to_u32() << 3) & 0x7_FFF0) == a { raise(mut m, 0x200) }
+priv fn decode_samples(mut m: Machine, i: u32) {
+    let a = m.spu.voices[i].address & 0x7_FFF0
+    let head = m.spu.ram[a].to_u32()
+    let flag = m.spu.ram[a | 1].to_u32()
+    if (m.spu.registers[0xD5] & 0x40) != 0 && ((m.spu.registers[0xD2].to_u32() << 3) & 0x7_FFF0) == a { m.raise(0x200) }
     let sh = (if (head & 15) > 12 { 9 } else { head & 15 }).to_i32()
-    let (f0, f1) = (F0[(head >> 4) & 7], F1[(head >> 4) & 7])
-    let s1 = m.vbuf[(o + 28) % 768].to_i32()
-    let s2 = m.vbuf[(o + 27) % 768].to_i32()
-    m.vbuf[o % 768] = s1.to_i16()
+    let (f0, f1) = (ADPCM_LAST[(head >> 4) & 7], ADPCM_OLDER[(head >> 4) & 7])
+    let s1 = m.spu.voices[i].samples[28].to_i32()
+    let s2 = m.spu.voices[i].samples[27].to_i32()
+    m.spu.voices[i].samples[0] = s1.to_i16()
     for k in 0..28u32 {
-        let n = m.sram[(a + 2 + (k >> 1)) & 0x7_FFFF].to_u32() >> ((k & 1) * 4)
+        let n = m.spu.ram[(a + 2 + (k >> 1)) & 0x7_FFFF].to_u32() >> ((k & 1) * 4)
         let t = (n << 12).to_i16().to_i32() >> sh
         let s = std.num.clamp(t + ((s1 * f0 + s2 * f1 + 32) >> 6), -32768, 32767)
         s2 = s1
         s1 = s
-        m.vbuf[(o + 1 + k) % 768] = s.to_i16()
+        m.spu.voices[i].samples[(k + 1) & 31] = s.to_i16()
     }
-    if (flag & 4) != 0 { m.vrep[i] = a }
-    m.va[i] = a + 16
+    if (flag & 4) != 0 { m.spu.voices[i].repeat_address = a }
+    m.spu.voices[i].address = a + 16
     if (flag & 1) != 0 {
-        m.va[i] = m.vrep[i]
-        m.sendx |= 1 << i
-        if (flag & 2) == 0 { m.vph[i] = 0 }
+        m.spu.voices[i].address = m.spu.voices[i].repeat_address
+        m.spu.ended |= 1 << i
+        if (flag & 2) == 0 { m.spu.voices[i].phase = 0 }
     }
 }
 
 /// One step of a voice's volume envelope `e`; returns how many samples it lasts.
-@overflow(wrap) @inline(always)
-fn envelope(mut m: M, i: u32, mut e: i32) -> u32 {
-    let lo = m.sreg[i * 8 + 4].to_u32()
-    let hi = m.sreg[i * 8 + 5].to_u32()
-    let (rate, st, down, ex): (u32, u32, bool, bool) = match m.vph[i] {
+@overflow(wrap)
+@inline(always)
+priv fn envelope(mut m: Machine, i: u32, mut e: i32) -> u32 {
+    let lo = m.spu.registers[i * 8 + 4].to_u32()
+    let hi = m.spu.registers[i * 8 + 5].to_u32()
+    let (rate, st, down, ex): (u32, u32, bool, bool) = match m.spu.voices[i].phase {
         1 => ((lo >> 10) & 31, (lo >> 8) & 3, false, (lo & 0x8000) != 0)
         2 => ((lo >> 4) & 15, 0, true, true)
         3 => ((hi >> 8) & 31, (hi >> 6) & 3, (hi & 0x4000) != 0, (hi & 0x8000) != 0)
@@ -98,101 +134,103 @@ fn envelope(mut m: M, i: u32, mut e: i32) -> u32 {
         if down { d = (d * e) >> 15 } else if e > 0x6000 { wait *= 4 }
     }
     e = std.num.clamp(e + d, 0, 0x7FFF)
-    match m.vph[i] {
-        1 => { if e == 0x7FFF { m.vph[i] = 2 } }
-        2 => { if e <= ((lo & 15) + 1).to_i32() * 0x800 { m.vph[i] = 3 } }
-        4 => { if e == 0 { m.vph[i] = 0 } }
+    match m.spu.voices[i].phase {
+        1 => { if e == 0x7FFF { m.spu.voices[i].phase = 2 } }
+        2 => { if e <= ((lo & 15) + 1).to_i32() * 0x800 { m.spu.voices[i].phase = 3 } }
+        4 => { if e == 0 { m.spu.voices[i].phase = 0 } }
         _ => {}
     }
     wait
 }
 
-@overflow(wrap) @inline(always)
-fn vol(v: u16) -> i32 { if v >= 0x8000 { 0x7FFF } else { (v << 1).to_i16().to_i32() } }
+@overflow(wrap)
+@inline(always)
+priv fn volume(v: u16) -> i32 { if v >= 0x8000 { 0x7FFF } else { (v << 1).to_i16().to_i32() } }
 
 /// Make every sample that is due by now.
 @overflow(wrap)
-pub fn spu_run(mut m: M) {
-    while m.sat + 768 <= m.cyc {
-        let n = std.num.min((m.cyc - m.sat) / 768, 64).to_u32()
-        m.sat += n.to_u64() * 768
-        spu_mix(mut m, n)
+pub fn Spu.run(mut m: Machine) {
+    while m.spu.synced_at + 768 <= m.clock {
+        let n = std.num.min((m.clock - m.spu.synced_at) / 768, 64).to_u32()
+        m.spu.synced_at += n.to_u64() * 768
+        mix(mut m, n)
     }
 }
 
 /// Mix `n` samples, up to 64, one voice after the other.
-@overflow(wrap) @inline(never)
-fn spu_mix(mut m: M, n: u32) {
-    let ctl = m.sreg[0xD5].to_u32()
+@overflow(wrap)
+@inline(never)
+priv fn mix(mut m: Machine, n: u32) {
+    let ctl = m.spu.registers[0xD5].to_u32()
     let l: [i32; 64] = [0; 64]
     let r: [i32; 64] = [0; 64]
     // The noise, and the output of the last voice, which can bend the pitch of the next.
     let noise: [i32; 64] = [0; 64]
     let last: [i32; 64] = [0; 64]
-    let non = m.sreg[0xCA].to_u32() | (m.sreg[0xCB].to_u32() << 16)
-    let pmon = m.sreg[0xC8].to_u32() | (m.sreg[0xC9].to_u32() << 16)
+    let non = m.spu.registers[0xCA].to_u32() | (m.spu.registers[0xCB].to_u32() << 16)
+    let pmon = m.spu.registers[0xC8].to_u32() | (m.spu.registers[0xC9].to_u32() << 16)
     if non != 0 { for k in 0..n {
-        m.noisec -= 4 + ((ctl >> 8) & 3)
-        if m.noisec > 0x7FFF_FFFF {
-            m.noisec += 0x2_0000 >> ((ctl >> 10) & 15)
-            let x = m.noise
-            m.noise = (x << 1) | (((x >> 15) ^ (x >> 12) ^ (x >> 11) ^ (x >> 10) ^ 1) & 1)
+        m.spu.noise_timer -= 4 + ((ctl >> 8) & 3)
+        if m.spu.noise_timer > 0x7FFF_FFFF {
+            m.spu.noise_timer += 0x2_0000 >> ((ctl >> 10) & 15)
+            let x = m.spu.noise
+            m.spu.noise = (x << 1) | (((x >> 15) ^ (x >> 12) ^ (x >> 11) ^ (x >> 10) ^ 1) & 1)
         }
-        noise[k & 63] = m.noise.to_i16().to_i32()
+        noise[k & 63] = m.spu.noise.to_i16().to_i32()
     } }
     for i in 0..24u32 {
-        if m.vph[i] != 0 {
+        if m.spu.voices[i].phase != 0 {
             let bend = i > 0 && ((pmon >> i) & 1) != 0
             let hiss = ((non >> i) & 1) != 0
             let keep = ((pmon >> i) & 2) != 0
-            let pitch = std.num.min(m.sreg[i * 8 + 2].to_u32(), 0x4000)
-            let (vl, vr) = (vol(m.sreg[i * 8]), vol(m.sreg[i * 8 + 1]))
-            let e = m.venv[i]
-            let wait = m.vcnt[i]
-            let p = m.vpos[i]
+            let pitch = std.num.min(m.spu.registers[i * 8 + 2].to_u32(), 0x4000)
+            let (vl, vr) = (volume(m.spu.registers[i * 8]), volume(m.spu.registers[i * 8 + 1]))
+            let e = m.spu.voices[i].level
+            let wait = m.spu.voices[i].wait
+            let p = m.spu.voices[i].position
             for k in 0..n {
                 if p >= 28 << 12 {
                     p -= 28 << 12
-                    spu_block(mut m, i)
+                    decode_samples(mut m, i)
                 }
                 if wait > 1 { wait -= 1 } else { wait = envelope(mut m, i, mut e) }
-                if m.vph[i] == 0 {
+                if m.spu.voices[i].phase == 0 {
                     e = 0
                     break
                 }
-                let at = i * 32 + (p >> 12)
-                let s = m.vbuf[at % 768].to_i32()
-                s += ((m.vbuf[(at + 1) % 768].to_i32() - s) * (p & 4095).to_i32()) >> 12
+                let at = p >> 12
+                let s = m.spu.voices[i].samples[at & 31].to_i32()
+                s += ((m.spu.voices[i].samples[(at + 1) & 31].to_i32() - s) * (p & 4095).to_i32()) >> 12
                 if hiss { s = noise[k & 63] }
                 s = (s * e) >> 15
                 let step = pitch
-                if bend { step = std.num.min((m.sreg[i * 8 + 2].to_i32() * (last[k & 63] + 0x8000) >> 15).to_u32() & 0xFFFF, 0x4000) }
+                if bend { step = std.num.min((m.spu.registers[i * 8 + 2].to_i32() * (last[k & 63] + 0x8000) >> 15).to_u32() & 0xFFFF, 0x4000) }
                 if keep { last[k & 63] = s }
                 p += step
                 l[k & 63] += (s * vl) >> 15
                 r[k & 63] += (s * vr) >> 15
             }
-            m.vpos[i] = p
-            m.vcnt[i] = wait
-            m.venv[i] = e
+            m.spu.voices[i].position = p
+            m.spu.voices[i].wait = wait
+            m.spu.voices[i].level = e
         }
     }
     let on = (ctl & 0x4000) != 0
-    let (ml, mr) = (if on { vol(m.sreg[0xC0]) } else { 0 }, if on { vol(m.sreg[0xC1]) } else { 0 })
-    let cd = (ctl & 1) != 0 && !m.cmute
-    let (cl, cr) = (if cd { m.sreg[0xD8].to_i16().to_i32() } else { 0 }, if cd { m.sreg[0xD9].to_i16().to_i32() } else { 0 })
+    let (ml, mr) = (if on { volume(m.spu.registers[0xC0]) } else { 0 }, if on { volume(m.spu.registers[0xC1]) } else { 0 })
+    let cd = (ctl & 1) != 0 && !m.cd.muted
+    let (cl, cr) = (if cd { m.spu.registers[0xD8].to_i16().to_i32() } else { 0 }, if cd { m.spu.registers[0xD9].to_i16().to_i32() } else { 0 })
     for k in 0..n {
         let x = (l[k & 63] * ml) >> 15
         let y = (r[k & 63] * mr) >> 15
-        if m.cdr != m.cdw {
-            x += (m.cda[(m.cdr * 2) & 0xFFFF].to_i32() * cl) >> 15
-            y += (m.cda[(m.cdr * 2 + 1) & 0xFFFF].to_i32() * cr) >> 15
-            m.cdr = (m.cdr + 1) & 0x7FFF
+        if m.spu.cd_read != m.spu.cd_write {
+            x += (m.spu.cd_audio[(m.spu.cd_read * 2) & 0xFFFF].to_i32() * cl) >> 15
+            y += (m.spu.cd_audio[(m.spu.cd_read * 2 + 1) & 0xFFFF].to_i32() * cr) >> 15
+            m.spu.cd_read = (m.spu.cd_read + 1) & 0x7FFF
         }
-        if m.outn < 4096 {
-            m.out[(m.outn * 2) & 8191] = std.num.clamp(x, -32768, 32767).to_i16()
-            m.out[(m.outn * 2 + 1) & 8191] = std.num.clamp(y, -32768, 32767).to_i16()
-            m.outn += 1
+        if m.spu.output_len < 4096 {
+            m.spu.output[(m.spu.output_len * 2) & 8191] = std.num.clamp(x, -32768, 32767).to_i16()
+            m.spu.output[(m.spu.output_len * 2 + 1) & 8191] = std.num.clamp(y, -32768, 32767).to_i16()
+            m.spu.output_len += 1
         }
     }
 }
