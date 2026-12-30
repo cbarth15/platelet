@@ -37,7 +37,6 @@ pub struct Gpu {
 
     // The picture.
     pub display_start: u32
-    pub display_columns: u32
     pub display_lines: u32
     pub display_mode: u32
     pub display_off: bool
@@ -140,7 +139,6 @@ pub fn Gpu.gp1(mut gpu: Gpu, v: u32) {
         3 => { gpu.display_off = (v & 1) != 0 }
         4 => { gpu.dma_direction = v & 3 }
         5 => { gpu.display_start = v & 0x7_FFFF }
-        6 => { gpu.display_columns = v & 0xFF_FFFF }
         7 => { gpu.display_lines = v & 0xF_FFFF }
         8 => { gpu.display_mode = v & 0xFF }
         0x10 => match v & 15 {
