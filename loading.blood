@@ -5,6 +5,7 @@ namespace platelet
 pub struct Error { pub message: str }
 
 /// Switch the console on with everything that the command line names.
+@inline(never)
 pub fn Machine.load(mut m: Machine, options: Options) needs { Sdl, Sys, std.sys.Fs } fails { Error } {
     m.reset()
     m.tty.enabled = options.tty
