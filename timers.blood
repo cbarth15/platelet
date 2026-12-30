@@ -16,15 +16,13 @@ pub struct Timer {
 
 /// Cycles for each 11 ticks, or 0 for a timer that stands still.
 @overflow(wrap)
-pub fn Timer.rate(m: Machine, i: u32) -> u64 {
+priv fn Timer.rate(m: Machine, i: u32) -> u64 {
     let mode = m.timers[i].mode
-    if i == 0 && (mode & 0x100) != 0 { return 7 * m.gpu.dot_divider() }
-    if i == 1 && (mode & 0x100) != 0 { return m.line_cycles().to_u64() * 11 }
-    if i == 2 {
-        if (mode & 7) == 1 || (mode & 7) == 7 { return 0 }
-        if (mode & 0x200) != 0 { return 88 }
+    match i {
+        0 => if (mode & 0x100) != 0 { 7 * m.gpu.dot_divider() } else { 11 }
+        1 => if (mode & 0x100) != 0 { m.line_cycles().to_u64() * 11 } else { 11 }
+        _ => if (mode & 7) is 1 | 7 { 0 } else if (mode & 0x200) != 0 { 88 } else { 11 }
     }
-    11
 }
 
 @overflow(wrap)
@@ -36,32 +34,29 @@ pub fn Timer.sync(mut m: Machine, i: u32) {
     }
     let n = (m.clock - m.timers[i].synced_at) * 11 / rate
     m.timers[i].synced_at += n * rate / 11
-    Timer.advance(mut m, i, n.to_u32())
+    if m.timers[i].count_on(n.to_u32()) { m.raise(0x10 << i) }
 }
 
+/// Count `n` further. True if that causes an interrupt.
 @overflow(wrap)
-pub fn Timer.advance(mut m: Machine, i: u32, n: u32) {
-    if n == 0 { return }
-    let mode = m.timers[i].mode
-    let target = if m.timers[i].target == 0 { 0x1_0000 } else { m.timers[i].target }
-    let old = m.timers[i].count
-    let now = old + n
+priv fn Timer.count_on(mut t: Timer, n: u32) -> bool {
+    let target = if t.target == 0 { 0x1_0000 } else { t.target }
+    if n == 0 { return false }
+    let now = t.count + n
     let hit: u32 = 0
-    if old < target && now >= target {
+    if t.count < target && now >= target {
         hit = 0x10
-        m.timers[i].mode |= 0x800
-        if (mode & 8) != 0 { now %= target }
+        t.mode |= 0x800
+        if (t.mode & 8) != 0 { now %= target }
     }
     if now > 0xFFFF {
         hit |= 0x20
-        m.timers[i].mode |= 0x1000
-        now &= 0xFFFF
+        t.mode |= 0x1000
     }
-    m.timers[i].count = now
-    if (mode & hit) != 0 && !m.timers[i].fired {
-        if (mode & 0x40) == 0 { m.timers[i].fired = true }
-        m.raise(0x10 << i)
-    }
+    t.count = now & 0xFFFF
+    if (t.mode & hit) == 0 || t.fired { return false }
+    t.fired = (t.mode & 0x40) == 0
+    true
 }
 
 /// When does the next timer interrupt come? That only changes with a timer event or a write to a timer.
@@ -74,10 +69,8 @@ pub fn Timer.plan(mut m: Machine) {
         if (mode & 0x30) != 0 && rate != 0 && !m.timers[i].fired {
             let c = m.timers[i].count
             let goal: u32 = if (mode & 0x10) != 0 && c < m.timers[i].target { m.timers[i].target } else { 0x1_0000 }
-            let t = m.timers[i].synced_at + (goal - c).to_u64() * rate / 11 + 1
-            if t < best { best = t }
+            best = std.num.min(best, m.timers[i].synced_at + (goal - c).to_u64() * rate / 11 + 1)
         }
     }
-    if best != NEVER && best < m.clock + 32 { best = m.clock + 32 }
-    m.events[EVENT_TIMER] = best
+    m.events[EVENT_TIMER] = std.num.max(best, m.clock + 32)
 }
