@@ -76,6 +76,10 @@ differences in the picture.
 
 ## Tests
 
+    blood test
+
+checks the plain arithmetic, and
+
     python3 tests/run.py ./platelet-bench BIOS TESTS_DIR [filter]
 
 compares with the console recordings in ps1-tests (needs Python with NumPy and Pillow).

@@ -1,0 +1,44 @@
+/// Tests of the parts that are plain arithmetic. Everything else is compared with a real console by tests/run.py.
+namespace platelet
+
+test "every value of a video block has a place of its own" {
+    let seen: u64 = 0
+    for i in 0..64u32 { seen |= 1u64 << ZIG[i].to_u64() }
+    assert seen == 0xFFFF_FFFF_FFFF_FFFF
+}
+
+test "a video block with only an average is flat" {
+    // The console's table: its first row is constant, and here the others don't matter.
+    let t: [i16; 64] = [0; 64]
+    for x in 0..8u32 { t[x * 2] = 0x5A82 >> 3 }
+    let a: [i32; 32] = [0; 32]
+    let b: [i32; 64] = [0; 64]
+    a[0] = 800
+    idct(a, mut b, t)
+    for x in 0..8u32 {
+        assert b[x] == b[0]
+        assert b[x + 8] == 0
+    }
+    assert b[0] == (800 * (0x5A82 >> 3) + 0xFFF) >> 13
+}
+
+test "transparency follows the four modes and never overflows" {
+    let (white, grey) = (all(0x7FFF), all(0x4210))
+    assert std.simd.u16x16.lane(blend(white, all(0), 0), 3) == 0x3DEF
+    assert std.simd.u16x16.lane(blend(white, grey, 1), 3) == 0x7FFF
+    assert std.simd.u16x16.lane(blend(grey, white, 2), 3) == 0
+    assert std.simd.u16x16.lane(blend(grey, all(0x1084), 3), 3) == 0x4631
+}
+
+test "an edge passes through both of its ends" {
+    for h in 1..200i32 {
+        let k = slope(37 - h, h)
+        assert edge(100, k, 0) == 100
+        assert edge(100, k, h) == 137 - h
+    }
+}
+
+test "disc times count in decimal digits" {
+    for i in 0..100u32 { assert unbcd(bcd(i).to_u32().to_u8()) == i }
+    assert bcd(59) == 0x59
+}
