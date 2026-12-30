@@ -1,4 +1,6 @@
-/// The front end: command line, discs, and an SDL2 window with sound and controls.
+/// Platelet, a simple, fast and very small PlayStation emulator. Speed and size come before game compatibility.
+///
+/// This is the front end: command line, discs, and an SDL2 window with sound and controls.
 /// The program is linked without Blood's runtime (see build.sh), so there is no heap here, and no `str`.
 namespace platelet
 
@@ -43,7 +45,7 @@ extern service Again {
 }
 
 const HELP: str = """
-platelet: a tiny PlayStation emulator
+platelet: a tiny, fast PlayStation emulator that many games won't run on
 
   platelet [--bios FILE] [--card FILE] [--intro] [--nojit] [--tty] GAME
 

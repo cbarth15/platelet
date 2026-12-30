@@ -1,5 +1,4 @@
-/// The geometry coprocessor. Exact arithmetic, but the overflow flags of MAC1 to MAC3 are left out,
-/// and division is a real division instead of the console's lookup table.
+/// The geometry coprocessor. Exact arithmetic, but the overflow flags of MAC1 to MAC3 are left out.
 namespace platelet
 
 /// Element `i` of the 16-bit values packed from control register `base`.
