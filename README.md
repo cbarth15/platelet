@@ -51,6 +51,7 @@ There is also support for game controllers, which hasn't been tried with a real 
 ## How it's fast
 
 - `jit.blood` turns MIPS code into x86-64. `cpu.blood` interprets the odd cases, or everything with `--nojit`.
+  Jumping into that new code is the only thing that needs `std.Unsafe`.
 - Loops that only wait are skipped up to the next event.
 - `gpu.blood` paints 16 pixels at a time, on the CPU.
 - `mdec.blood` (films) and `spu.blood` (sound) work on whole blocks and batches.

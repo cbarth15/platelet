@@ -66,9 +66,10 @@ pub fn platelet_main(argc: i32, argv: u64) -> i32 {
 
 @export("platelet_run")
 pub fn platelet_run(mut m: M, argc: i32, argv: u64) -> i32 {
-    provide { std.Unsafe, Sdl, Sys, Jit } {
+    provide { Sdl, Sys } {
         if !setup(mut m, argc, argv, 1) { return 1 }
-        play(mut m)
+        // Unsafe only for the recompiler: see `Jit`.
+        provide { std.Unsafe, Jit } { play(mut m) }
         0
     }
 }

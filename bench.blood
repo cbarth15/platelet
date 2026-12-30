@@ -45,7 +45,7 @@ fn show(v: u64, text: [u8]) needs { Sdl } {
 
 @overflow(wrap) @export("bench_run")
 pub fn bench_run(mut m: M, argc: i32, argv: u64) -> i32 {
-    provide { std.Unsafe, Sdl, Sys, Jit } {
+    provide { Sdl, Sys } {
         if argc < 5 || !setup(mut m, argc, argv, 4) { return 1 }
         let a: [u8; 1024] = [0; 1024]
         let out: [u8; 1024] = [0; 1024]
@@ -76,7 +76,8 @@ pub fn bench_run(mut m: M, argc: i32, argv: u64) -> i32 {
                 i += 1
                 if m.frames >= f && m.frames < f + 6 { m.pad &= ~bits }
             }
-            run(mut m)
+            // Unsafe only for the recompiler: see `Jit`.
+            provide { std.Unsafe, Jit } { run(mut m) }
             if save { for k in 0..m.outn * 2 {
                 let v = m.out[k & 8191].to_u16()
                 let _ = Sdl.write(wav, [v.to_u8(), (v >> 8).to_u8()], 1, 2)

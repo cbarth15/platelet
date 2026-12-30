@@ -16,6 +16,9 @@ extern service Sys {
     fn address(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove"
 }
 
+/// The jump into the machine code written below, and the only use of `std.Unsafe` in Platelet: no compiler can check
+/// code that doesn't exist yet. Each program (main.blood, bench.blood) allows it for the one call that runs the
+/// console, and not while it reads the command line and opens files.
 extern service Jit {
     @indirect fn enter(code: u64, mut c: Core, @ptr tab: [u32], base: u64, slot: u32) -> u32
 }
