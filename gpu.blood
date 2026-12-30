@@ -340,8 +340,13 @@ pub fn Gpu.upload_row(mut gpu: Gpu, ram: [u32; 1048576], address: u32, n: u32) -
         gpu.vram[(to + i * 2 + 1) & 0x7_FFFF] = ((word >> 16) | gpu.mask_set).to_u16()
         i += 1
     }
-    gpu.upload.advance(words * 2)
-    if gpu.upload.is_done() { gpu.input = .Command }
+    // Written out, not `Transfer.advance` and `is_done`: with those, the loops above are a few percent slower on films.
+    gpu.upload.column += words * 2
+    if gpu.upload.column == gpu.upload.width {
+        gpu.upload.column = 0
+        gpu.upload.row += 1
+        if gpu.upload.row == gpu.upload.height { gpu.input = .Command }
+    }
     words
 }
 
