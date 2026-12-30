@@ -23,7 +23,7 @@ pub fn Machine.load(mut m: Machine, options: Options) needs { Sdl, Sys, std.sys.
 /// bios.bin in the folder for the user's data, such as ~/.local/share/platelet.
 priv fn default_bios() -> str needs { Sdl } {
     let .Some(folder) = Sdl.data_folder(c"", c"platelet") else { return "bios.bin" }
-    std.path.join(folder.to_str() ?? "", "bios.bin")
+    "${folder.to_str() ?? ""}bios.bin"
 }
 
 priv fn Machine.load_bios(mut m: Machine, path: str) needs { std.sys.Fs } fails { Error } {
@@ -35,16 +35,15 @@ priv fn Machine.load_bios(mut m: Machine, path: str) needs { std.sys.Fs } fails 
 }
 
 priv fn Machine.load_game(mut m: Machine, path: str) needs { Sys, std.sys.Fs } fails { Error } {
-    match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
-        "cue" => m.cd.load_cue(path) catch { _ => fail Error { message: "Can't read this cue sheet, or a file it names: $path" } }
-        "exe" => {
-            let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error { message: "Can't open the game: $path" } }
-            m.program_len = m.program.copy_from(bytes).to_u32()
-        }
-        _ => {
-            m.cd.open_file(std.path.OsPath.from_str(path)) catch { _ => fail Error { message: "Can't open the game: $path" } }
-            m.cd.track_count = 1
-        }
+    let name = std.text.ascii_lower_str(path)
+    if name.ends_with(".cue") {
+        m.cd.load_cue(path) catch { _ => fail Error { message: "Can't read this cue sheet, or a file it names: $path" } }
+    } else if name.ends_with(".exe") {
+        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error { message: "Can't open the game: $path" } }
+        m.program_len = m.program.copy_from(bytes).to_u32()
+    } else {
+        m.cd.open_file(std.path.OsPath.from_str(path)) catch { _ => fail Error { message: "Can't open the game: $path" } }
+        m.cd.track_count = 1
     }
 }
 
