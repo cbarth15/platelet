@@ -14,7 +14,7 @@ extern service Sys {
 }
 
 extern service Jit {
-    @indirect fn enter(code: u64, mut c: Core, @ptr tab: [u32], base: u64) -> u32
+    @indirect fn enter(code: u64, mut c: Core, @ptr tab: [u32], base: u64, slot: u32) -> u32
 }
 
 pub struct Block { pub pc: u32, pub n: u32, pub sum: u32 }
@@ -22,7 +22,9 @@ pub struct Block { pub pc: u32, pub n: u32, pub sum: u32 }
 @derive(Copy)
 pub struct Cold { pub at: u64, pub back: u64, pub op: u32, pub reg: u32, pub pc: u32, pub n: u32 }
 
-const SIZE: u64 = 0x20_0000
+/// Blocks go in the first part, their unlikely sides in the rest.
+const HOT: u64 = 0x18_0000
+const SIZE: u64 = 0x40_0000
 /// Offsets from rbx.
 const HI: u32 = 0
 const LO: u32 = 4
@@ -40,7 +42,7 @@ const STEP: u64 = 24
 const LOOP: u64 = 31
 const ENTER: u64 = 38
 const NOREG: u32 = 32
-const START: [u8; 82] = [
+const START: [u8; 74] = [
     0xB8, 2, 0, 0, 0,
     // out: save r15d, restore registers
     0x44, 0x89, 0x7B, 12, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
@@ -50,28 +52,47 @@ const START: [u8; 82] = [
     // enter
     0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
     0x48, 0x8D, 0x9F, 0x80, 0, 0, 0, 0x48, 0x89, 0xF5, 0x49, 0x89, 0xD6, 0x44, 0x8B, 0x7B, 12,
-    0x8B, 0x43, 8, 0x25, 0xFC, 0xFF, 0x1F, 0, 0x8B, 0x44, 0x05, 0, 0x4C, 0x01, 0xF0, 0xFF, 0xE0
+    0x8B, 0x44, 0x0D, 0, 0x4C, 0x01, 0xF0, 0xFF, 0xE0
 ]
 
 @overflow(wrap)
 pub fn jit_start(mut m: M) needs { Sys } {
     if std.os.host_arch_raw() is .Some(a) && a != .X86_64 { return }
     m.code = Vec.filled<u8>(SIZE + 8192, 0)
-    m.tab = Vec.filled<u32>(524288, 0)
+    m.tab = Vec.filled<u32>(655360, 0)
     let none: [u8; 1] = [0]
     let base = Sys.address(mut m.code, none, 0)
     m.cbase = (0 - base) & 4095
     m.entry = base + m.cbase
     m.jit = Sys.protect(m.entry, SIZE + 4096, 7) == 0
     bytes(mut m, START)
+    m.cc = HOT
 }
+
+/// Byte offset in the table for an address in RAM or ROM.
+@overflow(wrap) @inline(always)
+fn slot(pc: u32) -> u32 { if (pc & 0x1F80_0000) == 0 { pc & 0x1F_FFFC } else { 0x20_0000 | (pc & 0x7_FFFC) } }
+
+@overflow(wrap)
+fn forget(mut m: M, pc: u32) { m.tab[(slot(pc) >> 2).to_u64()] = 0 }
 
 /// Run recompiled code until something needs attention.
 @overflow(wrap)
 pub fn recompiled(mut m: M) needs { Jit } {
     let left = std.num.min(m.next - m.cyc, 0x1000_0000).to_i32()
     m.c.left = left
-    let why = Jit.enter(m.entry + ENTER, mut m.c, m.tab, m.entry)
+    let why: u32 = 0
+    while true {
+        why = Jit.enter(m.entry + ENTER, mut m.c, m.tab, m.entry, slot(m.c.pc))
+        // GTE commands are frequent enough to go straight there and back.
+        if why != 1 { break }
+        let op = fetch(m, m.c.pc)
+        if (op >> 25) != 0x25 { break }
+        gte(mut m, op)
+        m.c.pc += 4
+        m.c.left -= 2
+        if m.c.left <= 0 { break }
+    }
     m.cyc += (left - m.c.left).to_u64()
     m.npc = m.c.pc + 4
     match why {
@@ -80,7 +101,7 @@ pub fn recompiled(mut m: M) needs { Jit } {
         2 => compile(mut m)
         _ => {
             m.cyc = idle(mut m, m.c.at, m.c.pc, m.cyc)
-            if m.busy[(m.c.at >> 2) & 63] == m.c.at { m.tab[((m.c.block >> 2) & 0x7_FFFF).to_u64()] = 0 }
+            if m.busy[(m.c.at >> 2) & 63] == m.c.at { forget(mut m, m.c.block) }
         }
     }
 }
@@ -88,7 +109,7 @@ pub fn recompiled(mut m: M) needs { Jit } {
 @overflow(wrap)
 fn sum(m: M, pc: u32, n: u32) -> u32 {
     let s: u32 = 0
-    for i in 0..n { s = s * 33 + ram32(m, pc + i * 4) }
+    for i in 0..n { s = s * 33 + fetch(m, pc + i * 4) }
     s
 }
 
@@ -101,7 +122,7 @@ pub fn jit_check(mut m: M) {
         if sum(m, pc, n) == s {
             m.blk[k] = Block { pc, n, sum: s }
             k += 1
-        } else { m.tab[((pc >> 2) & 0x7_FFFF).to_u64()] = 0 }
+        } else { forget(mut m, pc) }
     }
     m.blk.truncate(k)
 }
@@ -227,12 +248,8 @@ fn finish(mut m: M, to: u32, n: u32) {
     set_pc(mut m, to)
     spend(mut m, n)
     go(mut m, 0x8E0F, TIME)
-    if (to & 0x1F80_0000) != 0 {
-        go(mut m, 0xE9, STEP)
-        return
-    }
     put_code(mut m, 0x858B, 2)
-    put_code(mut m, to & 0x1F_FFFC, 4)
+    put_code(mut m, slot(to), 4)
     bytes(mut m, [0x4C, 0x01, 0xF0, 0xFF, 0xE0])
 }
 
@@ -428,21 +445,21 @@ fn branch(mut m: M, op: u32, pc: u32, n: u32, from: u32) {
     let rs = (op >> 21) & 31
     let rt = (op >> 16) & 31
     let o = op >> 26
-    let slot = ram32(m, pc + 4)
+    let next = fetch(m, pc + 4)
     let to = if o == 2 || o == 3 { ((pc + 4) & 0xF000_0000) | ((op & 0x3FF_FFFF) << 2) } else { pc + 4 + (op.to_i16().to_u32() << 2) }
     if o != 2 && o != 3 { mem(mut m, 0x8B, 12, reg(rs)) }
     if o == 4 || o == 5 { mem(mut m, 0x8B, 13, reg(rt)) }
     if o == 0 && (op & 1) != 0 { constant(mut m, (op >> 11) & 31, pc + 8) }
     if o == 3 || (o == 1 && (rt & 0x1E) == 0x10) { constant(mut m, 31, pc + 8) }
     // If the delay slot can't finish, the interpreter starts again from the branch.
-    emit(mut m, slot, pc, n)
+    emit(mut m, next, pc, n)
     let all = n + 2
     if o == 0 {
         mem(mut m, 0x89, 12, PC)
         spend(mut m, all)
         go(mut m, 0x8E0F, TIME)
         bytes(mut m, [0x41, 0xF7, 0xC4, 0, 0, 0x80, 0x1F])
-        go(mut m, 0x850F, STEP)
+        go(mut m, 0x850F, TIME)
         bytes(mut m, [0x44, 0x89, 0xE0, 0x25, 0xFC, 0xFF, 0x1F, 0, 0x8B, 0x44, 0x05, 0, 0x4C, 0x01, 0xF0, 0xFF, 0xE0])
         return
     }
@@ -472,10 +489,11 @@ fn branch(mut m: M, op: u32, pc: u32, n: u32, from: u32) {
 
 @overflow(wrap) @inline(never)
 fn compile(mut m: M) {
-    if m.cn > SIZE - 0x4000 {
+    if m.cn > HOT - 0x4000 || m.cc > SIZE - 0x4000 {
         for i in 0..m.tab.len() { m.tab[i] = 0 }
         m.blk.clear()
         m.cn = START.len()
+        m.cc = HOT
     }
     m.cn = (m.cn + 15) & ~15
     let start = m.cn
@@ -484,16 +502,18 @@ fn compile(mut m: M) {
     m.known = 1
     m.cold.clear()
     // Code that was replaced without a flush is nearly always caught by its first word.
-    mem(mut m, 0x81, 7, RAM + (from & 0x1F_FFFC))
-    put_code(mut m, ram32(m, from), 4)
-    go(mut m, 0x850F, MISS)
+    if slot(from) < 0x20_0000 {
+        mem(mut m, 0x81, 7, RAM + slot(from))
+        put_code(mut m, ram32(m, from), 4)
+        let _ = go(mut m, 0x850F, MISS)
+    }
     let pc = from
     let n: u32 = 0
     while true {
-        let op = ram32(m, pc)
+        let op = fetch(m, pc)
         let o = op >> 26
         if (o > 0 && o < 8) || (op & 0xFC00_003E) == 8 {
-            if easy(ram32(m, pc + 4)) { branch(mut m, op, pc, n, from) } else { leave(mut m, pc, n) }
+            if easy(fetch(m, pc + 4)) { branch(mut m, op, pc, n, from) } else { leave(mut m, pc, n) }
             break
         }
         if !easy(op) {
@@ -508,6 +528,8 @@ fn compile(mut m: M) {
             break
         }
     }
+    let end = m.cn
+    m.cn = m.cc
     for i in 0..m.cold.len() {
         let c = m.cold[i]
         land(mut m, c.at)
@@ -521,8 +543,10 @@ fn compile(mut m: M) {
         }
         leave(mut m, c.pc, c.n)
     }
+    m.cc = m.cn
+    m.cn = end
     let words = n + 2
-    m.tab[((from >> 2) & 0x7_FFFF).to_u64()] = start.to_u32()
+    m.tab[(slot(from) >> 2).to_u64()] = start.to_u32()
     m.blk.push(Block { pc: from, n: words, sum: sum(m, from, words) })
     m.page[(from >> 12) & 511] = true
     m.page[(pc >> 12) & 511] = true

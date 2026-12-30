@@ -43,8 +43,10 @@ pub struct M {
     /// Where the usable part of `code` starts, in the vector and in memory.
     pub cbase: u64 = 0
     pub entry: u64 = 0
+    /// The ends of the hot and the cold code.
     pub cn: u64 = 0
-    /// For each word of RAM, the offset of the code that starts there.
+    pub cc: u64 = 0
+    /// For each word of RAM, the offset of the code that starts there; then the same for ROM.
     pub tab: Vec<u32> = []
     pub blk: Vec<Block> = []
     pub page: [bool; 512] = [false; 512]
@@ -416,9 +418,16 @@ fn dma_go(mut m: M, ch: u32) {
                     if (h & 0x80_0000) != 0 { break }
                 }
             } else if (ctl & 1) != 0 {
-                for _ in 0..n {
-                    gp0(mut m, ram32(m, a))
-                    a += step
+                let k = n
+                while k != 0 {
+                    // Whole rows of a picture go at once.
+                    let w = if step == 4 { upload_row(mut m, a, k) } else { 0 }
+                    if w == 0 {
+                        gp0(mut m, ram32(m, a))
+                        w = 1
+                    }
+                    a += step * w
+                    k -= w
                 }
             } else {
                 for _ in 0..n {

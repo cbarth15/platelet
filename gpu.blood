@@ -191,6 +191,28 @@ fn upload(mut m: M, w: u32) {
     }
 }
 
+/// Copy up to `n` words from RAM into the current row of an upload, if nothing special is going on.
+/// Returns how many it did.
+@overflow(wrap)
+pub fn upload_row(mut m: M, a: u32, n: u32) -> u32 {
+    if m.gst != 1 || m.mchk || m.xx + m.xw > 1024 { return 0 }
+    let w = std.num.min((m.xw - m.xi) / 2, n)
+    let at = (((m.xy + m.xj) & 511) << 10) + m.xx + m.xi
+    let set = m.mset * 0x1_0001
+    for i in 0..w {
+        let v = ram32(m, a + i * 4) | set
+        m.vram[(at + i * 2) & 0x7_FFFF] = v.to_u16()
+        m.vram[(at + i * 2 + 1) & 0x7_FFFF] = (v >> 16).to_u16()
+    }
+    m.xi += w * 2
+    if m.xi == m.xw {
+        m.xi = 0
+        m.xj += 1
+        if m.xj == m.xh { m.gst = 0 }
+    }
+    w
+}
+
 @overflow(wrap)
 fn fill(mut m: M) {
     let c = rgb15(m.gb[0])

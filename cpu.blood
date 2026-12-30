@@ -194,9 +194,9 @@ fn idle(mut m: M, pc: u32, top: u32, cyc: u64) -> u64 {
 @overflow(wrap) @inline
 fn sooner(c: u32, n: u32) -> u32 { if c > n { c - n } else { std.num.min(c, 1) } }
 
-/// Can recompiled code take over here? Not in the BIOS ROM, in a delay slot, or with the cache isolated.
+/// Can recompiled code take over here? Not in a delay slot, or with the cache isolated.
 @overflow(wrap) @inline(always)
-fn plain(m: M, pc: u32, nx: u32) -> bool { nx == pc + 4 && (pc & 0x1F80_0000) == 0 && (m.sr & 0x1_0000) == 0 }
+fn plain(m: M, pc: u32, nx: u32) -> bool { nx == pc + 4 && (m.sr & 0x1_0000) == 0 }
 
 /// The interpreter, until the next event or until recompiled code can take over. The hot state lives in locals, so that it stays in registers.
 @overflow(wrap) @inline(never)
