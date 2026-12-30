@@ -261,7 +261,7 @@ priv fn Gpu.upload_word(mut gpu: Gpu, w: u32) {
 /// Copy up to `n` words from RAM into the current row of an upload, if nothing special is going on.
 /// Returns how many it did.
 @overflow(wrap)
-pub fn Gpu.upload_row(mut gpu: Gpu, ram: [u32; 524288], a: u32, n: u32) -> u32 {
+pub fn Gpu.upload_row(mut gpu: Gpu, ram: [u32; 1048576], a: u32, n: u32) -> u32 {
     if gpu.input != 1 || gpu.mask_check || gpu.upload.x + gpu.upload.width > 1024 { return 0 }
     let w = std.num.min((gpu.upload.width - gpu.upload.column) / 2, n)
     let at = (((gpu.upload.y + gpu.upload.row) & 511) << 10) + gpu.upload.x + gpu.upload.column

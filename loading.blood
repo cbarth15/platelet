@@ -11,7 +11,7 @@ pub fn Machine.load(mut m: Machine, options: Options) needs { Sdl, Sys, std.sys.
     m.load_bios(options.bios.clone() ?? default_bios())?
     if options.game is .Some(game) {
         m.load_game(game)?
-        if !options.intro { m.bios[0x6000] = TRAP_SHELL }
+        if !options.intro { m.cpu.ram[BIOS_AT | 0x6000] = TRAP_SHELL }
     }
     m.sio.format_card()
     // Without a file, the card is a new one.
@@ -31,7 +31,7 @@ priv fn Machine.load_bios(mut m: Machine, path: str) needs { std.sys.Fs } fails 
     if bytes.len() < 524288 {
         fail Error { message: "No BIOS. Put one at ~/.local/share/platelet/bios.bin, or name it with --bios." }
     }
-    for i in 0..131072u64 { m.bios[i] = word_at(bytes, i * 4) }
+    for i in 0..131072u32 { m.cpu.ram[BIOS_AT | i] = word_at(bytes, i.to_u64() * 4) }
 }
 
 priv fn Machine.load_game(mut m: Machine, path: str) needs { std.sys.Fs } fails { Error } {

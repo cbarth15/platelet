@@ -16,55 +16,35 @@ pub struct Cpu {
     pub loop_block: u32
     pub gte: Gte
     pub scratchpad: [u32; 256]
-    pub ram: [u32; 524288]
+    /// 2 MB of RAM, then the BIOS.
+    pub ram: [u32; 1048576]
 
-    /// The instruction after the one at `pc`. Not `pc` + 4 in the delay slot of a branch.
-    pub next_pc: u32
     pub status: u32
     pub cause: u32
     pub epc: u32
+    /// The start of RAM, while the cache is isolated.
+    pub hidden_ram: [u32; 1024]
     /// Short backward branches known to do real work, by address.
     pub busy_loops: [u32; 64]
+    /// Where the interpreter's last branch goes.
+    pub branch_target: u32
 }
 
+/// Where the instruction at an address is, in bytes from the start of `Cpu.ram`.
 @overflow(wrap)
 @inline(always)
-pub fn Machine.fetch(m: Machine, pc: u32) -> u32 { if (pc & 0x1F80_0000) == 0 { m.read_ram(pc) } else { m.read_bios(pc) } }
+pub fn code_offset(pc: u32) -> u32 { if (pc & 0x1F80_0000) == 0 { pc & 0x1F_FFFC } else { 0x20_0000 | (pc & 0x7_FFFC) } }
 
-/// Memory access of `n` bytes; `clock` is the CPU loop's own copy of the time.
-@overflow(wrap)
 @inline(always)
-priv fn load(mut m: Machine, mut clock: u64, a: u32, n: u32) -> u32 {
-    let p = a & 0x1FFF_FFFF
-    if p < 0x80_0000 { return if n == 4 { m.read_ram(p) } else { m.read_ram(p) >> ((p & 3) * 8) } }
-    m.clock = clock
-    let v = m.read_bus(p, n)
-    clock = m.clock
-    v
-}
+pub fn Machine.fetch(m: Machine, pc: u32) -> u32 { m.cpu.ram[code_offset(pc) >> 2] }
 
+/// Enter the exception handler, from the instruction at `pc`. In the delay slot of a taken branch, the program has
+/// to come back to the branch.
 @overflow(wrap)
-@inline(always)
-priv fn store(mut m: Machine, mut clock: u64, a: u32, v: u32, n: u32) {
-    let p = a & 0x1FFF_FFFF
-    if p < 0x80_0000 {
-        if (m.cpu.status & 0x1_0000) == 0 { m.write_ram(p, merge(m.read_ram(p), p, v, n)) }
-        return
-    }
-    m.clock = clock
-    m.write_bus(p, v, n)
-    clock = m.clock
-}
-
-/// Enter the exception handler. `pc` is the instruction it hit, `next` the one that would have followed;
-/// if they aren't neighbours, `pc` sits in the delay slot of a taken branch.
-@overflow(wrap)
-priv fn exception(mut m: Machine, code: u32, pc: u32, next: u32) {
-    let bd = next != pc + 4
-    m.cpu.epc = if bd { pc - 4 } else { pc }
-    m.cpu.cause = (m.cpu.cause & 0x300) | (code << 2) | (if bd { 0x8000_0000 } else { 0 })
+priv fn exception(mut m: Machine, code: u32, pc: u32, delayed: bool) {
+    m.cpu.epc = if delayed { pc - 4 } else { pc }
+    m.cpu.cause = (m.cpu.cause & 0x300) | (code << 2) | (if delayed { 0x8000_0000 } else { 0 })
     m.cpu.pc = if (m.cpu.status & 0x40_0000) != 0 { 0xBFC0_0180 } else { 0x8000_0080 }
-    m.cpu.next_pc = m.cpu.pc + 4
     m.cpu.status = (m.cpu.status & ~0x3F) | ((m.cpu.status << 2) & 0x3F)
 }
 
@@ -73,13 +53,16 @@ priv fn exception(mut m: Machine, code: u32, pc: u32, next: u32) {
 pub fn Machine.run_frame(mut m: Machine) needs { Jit, Sys } {
     m.frame_done = false
     while !m.frame_done {
-        while m.clock < m.next_event { if m.jit.enabled && recompilable(m, m.cpu.pc, m.cpu.next_pc) { m.run_recompiled() } else { m.interpret() } }
+        while m.clock < m.next_event {
+            let most = std.num.min((m.next_event - m.clock + 1) / 2, 0x1000_0000).to_i32()
+            if m.jit.enabled { m.run_recompiled() } else { m.interpret(most) }
+        }
         m.run_events()
         if (m.irq_status & m.irq_mask) != 0 && (m.cpu.status & 0x401) == 0x401 {
             // A GTE command under an interrupt still runs; the BIOS then skips it.
             let op = m.fetch(m.cpu.pc)
             if (op >> 25) == 0x25 { m.cpu.gte.run(op) }
-            exception(mut m, 0, m.cpu.pc, m.cpu.next_pc)
+            exception(mut m, 0, m.cpu.pc, false)
         }
     }
 }
@@ -98,7 +81,6 @@ priv fn patched_call(mut m: Machine, op: u32) {
         }
         if m.program_len > 0x800 { start_program(mut m) } else {
             m.cpu.pc = m.cpu.r[31]
-            m.cpu.next_pc = m.cpu.pc + 4
         }
     } else {
         // The table entry starts with "li $t0, address", which still has to happen.
@@ -125,7 +107,6 @@ priv fn start_program(mut m: Machine) {
     let n = std.num.min(word_at(m.program, 0x1C), m.program_len - 0x800).to_u64()
     for i in 0..n / 4 { m.write_ram(to + i.to_u32() * 4, word_at(m.program, 0x800 + i * 4)) }
     m.cpu.pc = word_at(m.program, 0x10)
-    m.cpu.next_pc = m.cpu.pc + 4
     m.cpu.r[28] = word_at(m.program, 0x14)
     let sp = word_at(m.program, 0x30) + word_at(m.program, 0x34)
     if sp != 0 {
@@ -247,120 +228,190 @@ pub fn Machine.skip_idle(mut m: Machine, pc: u32, top: u32, clock: u64) -> u64 {
     if turns == left { clock + (turns * cost).to_u64() } else { m.next_event }
 }
 
-/// Can recompiled code take over here? Not in a delay slot, or with the cache isolated.
-@overflow(wrap)
-@inline(always)
-priv fn recompilable(m: Machine, pc: u32, next: u32) -> bool { next == pc + 4 && (m.cpu.status & 0x1_0000) == 0 }
-
-/// The interpreter, until the next event or until recompiled code can take over. The hot state lives in locals, so that it stays in registers.
-@overflow(wrap)
-@inline(never)
-pub fn Machine.interpret(mut m: Machine) {
-    let pc = m.cpu.pc
-    let next = m.cpu.next_pc
-    let clock = m.clock
-    let jit = m.jit.enabled
-    while clock < m.next_event {
-        let op = m.fetch(pc)
-        let to = next + 4
-        clock += 2
-        let rt = (op >> 16) & 31
-        let rd = (op >> 11) & 31
-        let a = m.cpu.r[(op >> 21) & 31]
-        let b = m.cpu.r[rt]
-        let imm = op.to_i16().to_u32()
-        let o = op >> 26
-        match (if o == 0 { 64 | (op & 63) } else { o }) {
-            64 => { m.cpu.r[rd] = b << ((op >> 6) & 31) }
-            66 => { m.cpu.r[rd] = b >> ((op >> 6) & 31) }
-            67 => { m.cpu.r[rd] = (b.to_i32() >> ((op >> 6) & 31).to_i32()).to_u32() }
-            68 => { m.cpu.r[rd] = b << (a & 31) }
-            70 => { m.cpu.r[rd] = b >> (a & 31) }
-            71 => { m.cpu.r[rd] = (b.to_i32() >> (a & 31).to_i32()).to_u32() }
-            72 => { to = a }
-            73 => {
-                m.cpu.r[rd] = to
-                to = a
-            }
-            80 => { m.cpu.r[rd] = m.cpu.hi }
-            81 => { m.cpu.hi = a }
-            82 => { m.cpu.r[rd] = m.cpu.lo }
-            83 => { m.cpu.lo = a }
-            88 => {
-                let p = a.to_i32().to_i64() * b.to_i32().to_i64()
-                m.cpu.lo = p.to_u32()
-                m.cpu.hi = (p >> 32).to_u32()
-            }
-            89 => {
-                let p = a.to_u64() * b.to_u64()
-                m.cpu.lo = p.to_u32()
-                m.cpu.hi = (p >> 32).to_u32()
-            }
-            90 | 91 => divide(mut m, a, b, op & 1)
-            96 | 97 => { m.cpu.r[rd] = a + b }
-            98 | 99 => { m.cpu.r[rd] = a - b }
-            100 => { m.cpu.r[rd] = a & b }
-            101 => { m.cpu.r[rd] = a | b }
-            102 => { m.cpu.r[rd] = a ^ b }
-            103 => { m.cpu.r[rd] = ~(a | b) }
-            106 => { m.cpu.r[rd] = if a.to_i32() < b.to_i32() { 1 } else { 0 } }
-            107 => { m.cpu.r[rd] = if a < b { 1 } else { 0 } }
-            1 => {
-                let neg = a.to_i32() < 0
-                if (rt & 0x1E) == 0x10 { m.cpu.r[31] = to }
-                if neg != ((rt & 1) != 0) { to = branch_target(mut m, mut clock, pc, next, imm) }
-            }
-            2 | 3 => {
-                if o == 3 { m.cpu.r[31] = to }
-                to = (next & 0xF000_0000) | ((op & 0x3FF_FFFF) << 2)
-                if pc - to < 128 && m.cpu.busy_loops[(pc >> 2) & 63] != pc { clock = m.skip_idle(pc, to, clock) }
-            }
-            4 => { if a == b { to = branch_target(mut m, mut clock, pc, next, imm) } }
-            5 => { if a != b { to = branch_target(mut m, mut clock, pc, next, imm) } }
-            6 => { if a.to_i32() <= 0 { to = branch_target(mut m, mut clock, pc, next, imm) } }
-            7 => { if a.to_i32() > 0 { to = branch_target(mut m, mut clock, pc, next, imm) } }
-            8 | 9 => { m.cpu.r[rt] = a + imm }
-            10 => { m.cpu.r[rt] = if a.to_i32() < imm.to_i32() { 1 } else { 0 } }
-            11 => { m.cpu.r[rt] = if a < imm { 1 } else { 0 } }
-            12 => { m.cpu.r[rt] = a & (op & 0xFFFF) }
-            13 => { m.cpu.r[rt] = a | (op & 0xFFFF) }
-            14 => { m.cpu.r[rt] = a ^ (op & 0xFFFF) }
-            15 => { m.cpu.r[rt] = op << 16 }
-            32 => { m.cpu.r[rt] = load(mut m, mut clock, a + imm, 1).to_i8().to_u32() }
-            33 => { m.cpu.r[rt] = load(mut m, mut clock, a + imm, 2).to_i16().to_u32() }
-            35 => { m.cpu.r[rt] = load(mut m, mut clock, a + imm, 4) }
-            36 => { m.cpu.r[rt] = load(mut m, mut clock, a + imm, 1) & 0xFF }
-            37 => { m.cpu.r[rt] = load(mut m, mut clock, a + imm, 2) & 0xFFFF }
-            40 => store(mut m, mut clock, a + imm, b, 1)
-            41 => store(mut m, mut clock, a + imm, b, 2)
-            43 => store(mut m, mut clock, a + imm, b, 4)
-            _ => {
-                m.cpu.pc = next
-                m.cpu.next_pc = to
-                m.clock = clock
-                interpret_rare(mut m, op, pc, next)
-                next = m.cpu.pc
-                to = m.cpu.next_pc
-                clock = m.clock
-            }
-        }
-        m.cpu.r[0] = 0
-        pc = next
-        next = to
-        if jit && recompilable(m, pc, next) { break }
-    }
-    m.cpu.pc = pc
-    m.cpu.next_pc = next
-    m.clock = clock
+/// How far the interpreter goes.
+@derive(Copy)
+priv struct Run {
+    /// Instructions until it goes where a branch leads, or stops.
+    n: i32
+    /// Whether a branch is waiting for its delay slot, and the instructions left after that.
+    jump: bool, rest: i32,
+    /// The time when no instructions are left.
+    end: u64
 }
 
-/// The target of a taken branch. Waiting loops end the burst here.
 @overflow(wrap)
 @inline(always)
-priv fn branch_target(mut m: Machine, mut clock: u64, pc: u32, next: u32, imm: u32) -> u32 {
-    let to = next + (imm << 2)
-    if imm >= 0xFFFF_FFE0 && m.cpu.busy_loops[(pc >> 2) & 63] != pc { clock = m.skip_idle(pc, to, clock) }
-    to
+priv fn Run.now(t: Run) -> u64 { t.end - ((t.n + t.rest) * 2).to_u64() }
+
+/// Something may have changed the time or the next event, so stop after this instruction.
+@inline(always)
+priv fn Run.stop(mut t: Run, m: Machine) {
+    t.n = 0
+    t.rest = 0
+    t.end = m.clock
+}
+
+/// Go to an address after the next instruction.
+@overflow(wrap)
+@inline(always)
+priv fn Run.branch(mut t: Run, mut m: Machine, pc: u32, to: u32) {
+    if pc - to < 128 && m.cpu.busy_loops[(pc >> 2) & 63] != pc {
+        m.clock = m.skip_idle(pc, to, t.now())
+        t.stop(m)
+    }
+    t.jump = true
+    m.cpu.branch_target = to
+    t.rest = t.n - 1
+    t.n = 1
+}
+
+/// Read `n` bytes at `a`.
+@overflow(wrap)
+@inline(always)
+priv fn Run.load(mut t: Run, mut m: Machine, a: u32, n: u32) -> u32 {
+    if (a & 0x1F80_0000) == 0 { return if n == 4 { m.read_ram(a) } else { m.read_ram(a) >> ((a & 3) * 8) } }
+    m.clock = t.now()
+    let v = m.read_bus(a & 0x1FFF_FFFF, n)
+    t.stop(m)
+    v
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn Run.store(mut t: Run, mut m: Machine, a: u32, v: u32, n: u32) {
+    if (a & 0x1F80_0000) == 0 {
+        m.write_ram(a, merge(m.read_ram(a), a, v, n))
+        return
+    }
+    m.clock = t.now()
+    m.write_bus(a & 0x1FFF_FFFF, v, n)
+    t.stop(m)
+}
+
+// The registers that an instruction names.
+@overflow(wrap)
+@inline(always)
+priv fn rs(m: Machine, op: u32) -> u32 { m.cpu.r[(op >> 21) & 31] }
+
+@overflow(wrap)
+@inline(always)
+priv fn rt(m: Machine, op: u32) -> u32 { m.cpu.r[(op >> 16) & 31] }
+
+@overflow(wrap)
+@inline(always)
+priv fn set_rt(mut m: Machine, op: u32, v: u32) { m.cpu.r[(op >> 16) & 31] = v }
+
+@overflow(wrap)
+@inline(always)
+priv fn set_rd(mut m: Machine, op: u32, v: u32) { m.cpu.r[(op >> 11) & 31] = v }
+
+/// The interpreter: `most` instructions, or fewer when something needs attention. It never stops between a branch
+/// and its delay slot.
+@overflow(wrap)
+@inline(never)
+pub fn Machine.interpret(mut m: Machine, most: i32) {
+    // Where the next instruction is in `ram`, and what to add to get its address.
+    let i = code_offset(m.cpu.pc)
+    let base = m.cpu.pc - i
+    let t = Run { n: most, jump: false, rest: 0, end: m.clock + (most * 2).to_u64() }
+    while true {
+        while t.n > 0 {
+            let op = m.cpu.ram[(i >> 2) & 0xF_FFFF]
+            i += 4
+            t.n -= 1
+            let a = rs(m, op)
+            let imm = op.to_i16().to_u32()
+            let o = op >> 26
+            match (if o == 0 { op & 63 } else { 64 | o }) {
+                0 => set_rd(mut m, op, rt(m, op) << ((op >> 6) & 31))
+                2 => set_rd(mut m, op, rt(m, op) >> ((op >> 6) & 31))
+                3 => set_rd(mut m, op, (rt(m, op).to_i32() >> ((op >> 6) & 31).to_i32()).to_u32())
+                4 => set_rd(mut m, op, rt(m, op) << (a & 31))
+                6 => set_rd(mut m, op, rt(m, op) >> (a & 31))
+                7 => set_rd(mut m, op, (rt(m, op).to_i32() >> (a & 31).to_i32()).to_u32())
+                8 | 9 => {
+                    if (op & 1) != 0 { set_rd(mut m, op, base + i + 4) }
+                    t.branch(mut m, base + i - 4, a)
+                }
+                16 => set_rd(mut m, op, m.cpu.hi)
+                17 => { m.cpu.hi = a }
+                18 => set_rd(mut m, op, m.cpu.lo)
+                19 => { m.cpu.lo = a }
+                24 => {
+                    let p = a.to_i32().to_i64() * rt(m, op).to_i32().to_i64()
+                    m.cpu.lo = p.to_u32()
+                    m.cpu.hi = (p >> 32).to_u32()
+                }
+                25 => {
+                    let p = a.to_u64() * rt(m, op).to_u64()
+                    m.cpu.lo = p.to_u32()
+                    m.cpu.hi = (p >> 32).to_u32()
+                }
+                26 | 27 => divide(mut m, a, rt(m, op), op & 1)
+                32 | 33 => set_rd(mut m, op, a + rt(m, op))
+                34 | 35 => set_rd(mut m, op, a - rt(m, op))
+                36 => set_rd(mut m, op, a & rt(m, op))
+                37 => set_rd(mut m, op, a | rt(m, op))
+                38 => set_rd(mut m, op, a ^ rt(m, op))
+                39 => set_rd(mut m, op, ~(a | rt(m, op)))
+                42 => set_rd(mut m, op, if a.to_i32() < rt(m, op).to_i32() { 1 } else { 0 })
+                43 => set_rd(mut m, op, if a < rt(m, op) { 1 } else { 0 })
+                65 | 68 | 69 | 70 | 71 => {
+                    let pc = base + i
+                    let yes = match o {
+                        1 => (a.to_i32() < 0) != ((op & 0x1_0000) != 0)
+                        4 => a == rt(m, op)
+                        5 => a != rt(m, op)
+                        6 => a.to_i32() <= 0
+                        _ => a.to_i32() > 0
+                    }
+                    if o == 1 && (op & 0x1E_0000) == 0x10_0000 { m.cpu.r[31] = pc + 4 }
+                    if yes { t.branch(mut m, pc - 4, pc + (imm << 2)) }
+                }
+                66 | 67 => {
+                    let pc = base + i
+                    if o == 3 { m.cpu.r[31] = pc + 4 }
+                    t.branch(mut m, pc - 4, (pc & 0xF000_0000) | ((op & 0x3FF_FFFF) << 2))
+                }
+                72 | 73 => set_rt(mut m, op, a + imm)
+                74 => set_rt(mut m, op, if a.to_i32() < imm.to_i32() { 1 } else { 0 })
+                75 => set_rt(mut m, op, if a < imm { 1 } else { 0 })
+                76 => set_rt(mut m, op, a & (op & 0xFFFF))
+                77 => set_rt(mut m, op, a | (op & 0xFFFF))
+                78 => set_rt(mut m, op, a ^ (op & 0xFFFF))
+                79 => set_rt(mut m, op, imm << 16)
+                96 => set_rt(mut m, op, t.load(mut m, a + imm, 1).to_i8().to_u32())
+                97 => set_rt(mut m, op, t.load(mut m, a + imm, 2).to_i16().to_u32())
+                99 => set_rt(mut m, op, t.load(mut m, a + imm, 4))
+                100 => set_rt(mut m, op, t.load(mut m, a + imm, 1) & 0xFF)
+                101 => set_rt(mut m, op, t.load(mut m, a + imm, 2) & 0xFFFF)
+                104 => t.store(mut m, a + imm, rt(m, op), 1)
+                105 => t.store(mut m, a + imm, rt(m, op), 2)
+                107 => t.store(mut m, a + imm, rt(m, op), 4)
+                82 => cop2(mut m, op, (op >> 16) & 31, (op >> 11) & 31)
+                114 => m.cpu.gte.write_data((op >> 16) & 31, t.load(mut m, a + imm, 4))
+                122 => t.store(mut m, a + imm, m.cpu.gte.read_data((op >> 16) & 31), 4)
+                _ => {
+                    let pc = base + i
+                    m.clock = t.now()
+                    m.cpu.pc = if t.jump { m.cpu.branch_target } else { pc }
+                    interpret_rare(mut m, op, pc - 4, t.jump)
+                    t.jump = true
+                    m.cpu.branch_target = m.cpu.pc
+                    t.stop(m)
+                }
+            }
+            m.cpu.r[0] = 0
+        }
+        if !t.jump { break }
+        i = code_offset(m.cpu.branch_target)
+        base = m.cpu.branch_target - i
+        t.jump = false
+        t.n = t.rest
+        t.rest = 0
+    }
+    m.cpu.pc = base + i
+    m.clock = t.now()
 }
 
 @inline(never)
@@ -378,31 +429,18 @@ priv fn divide(mut m: Machine, a: u32, b: u32, unsigned: u32) {
     }
 }
 
-/// Everything that is seldom used or slow anyway.
+/// Everything that is seldom used or slow anyway. `pc` is the instruction's address; `cpu.pc` says what follows it.
 @overflow(wrap)
 @inline(never)
-priv fn interpret_rare(mut m: Machine, op: u32, pc: u32, next: u32) {
+priv fn interpret_rare(mut m: Machine, op: u32, pc: u32, delayed: bool) {
     let rt = (op >> 16) & 31
-    let reg = (op >> 11) & 31
-    let at = m.cpu.r[(op >> 21) & 31] + op.to_i16().to_u32()
     match op >> 26 {
-        16 => cop0(mut m, op, rt, reg)
-        18 => cop2(mut m, op, rt, reg)
-        34 | 38 | 42 | 46 => unaligned(mut m, op, at, rt)
-        50 => {
-            let c = m.clock
-            let v = load(mut m, mut c, at, 4)
-            m.cpu.gte.write_data(rt, v)
-        }
-        58 => {
-            let v = m.cpu.gte.read_data(rt)
-            let c = m.clock
-            store(mut m, mut c, at, v, 4)
-        }
+        16 => cop0(mut m, op, rt, (op >> 11) & 31)
+        34 | 38 | 42 | 46 => unaligned(mut m, op, rs(m, op) + op.to_i16().to_u32(), rt)
         63 => patched_call(mut m, op)
         _ => {
             let code: u32 = if op >> 26 != 0 { 10 } else if (op & 63) == 12 { 8 } else if (op & 63) == 13 { 9 } else { 10 }
-            exception(mut m, code, pc, next)
+            exception(mut m, code, pc, delayed)
             m.kick()
         }
     }
@@ -424,9 +462,9 @@ priv fn cop0(mut m: Machine, op: u32, rt: u32, reg: u32) {
         }
         4 => {
             if reg == 12 {
+                let change = m.cpu.status ^ m.cpu.r[rt]
                 m.cpu.status = m.cpu.r[rt]
-                // The BIOS isolates the cache to flush it, which programs ask for after changing code.
-                if (m.cpu.status & 0x1_0000) != 0 { Recompiler.recheck(mut m) }
+                if (change & 0x1_0000) != 0 { isolate(mut m, (m.cpu.status & 0x1_0000) != 0) }
             }
             if reg == 13 { m.cpu.cause = (m.cpu.cause & ~0x300) | (m.cpu.r[rt] & 0x300) }
             m.kick()
@@ -437,6 +475,13 @@ priv fn cop0(mut m: Machine, op: u32, rt: u32, reg: u32) {
         }
         _ => {}
     }
+}
+
+/// The BIOS cuts the cache off from RAM to flush it, which programs ask for after changing code. It then clears
+/// the cache by writing to the first 4 KB, so those are put back afterwards.
+priv fn isolate(mut m: Machine, on: bool) {
+    if on { Recompiler.recheck(mut m) }
+    for i in 0..1024u32 { if on { m.cpu.hidden_ram[i] = m.cpu.ram[i] } else { m.cpu.ram[i] = m.cpu.hidden_ram[i] } }
 }
 
 @overflow(wrap)
@@ -459,14 +504,14 @@ priv fn cop2(mut m: Machine, op: u32, rt: u32, reg: u32) {
 @overflow(wrap)
 @inline(never)
 priv fn unaligned(mut m: Machine, op: u32, a: u32, rt: u32) {
-    let c = m.clock
-    let w = load(mut m, mut c, a & ~3, 4)
+    let p = a & 0x1FFF_FFFC
+    let w = m.read_bus(p, 4)
     let s = (a & 3) * 8
     let b = m.cpu.r[rt]
     match op >> 26 {
         34 => { m.cpu.r[rt] = (w << (24 - s)) | (b & (0xFF_FFFF >> s)) }
         38 => { m.cpu.r[rt] = (w >> s) | (b & ~(0xFFFF_FFFF >> s)) }
-        42 => store(mut m, mut c, a & ~3, (b >> (24 - s)) | (w & (0xFFFF_FF00 << s)), 4)
-        _ => store(mut m, mut c, a & ~3, (b << s) | (w & ~(0xFFFF_FFFF << s)), 4)
+        42 => m.write_bus(p, (b >> (24 - s)) | (w & (0xFFFF_FF00 << s)), 4)
+        _ => m.write_bus(p, (b << s) | (w & ~(0xFFFF_FFFF << s)), 4)
     }
 }

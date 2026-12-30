@@ -20,7 +20,6 @@ pub struct Machine {
     /// First, because its machine code has to start on a page.
     pub jit: Recompiler
     pub cpu: Cpu
-    pub bios: [u32; 131072]
     pub gpu: Gpu
     pub spu: Spu
     pub cd: CdDrive
@@ -75,7 +74,6 @@ pub fn Tty.flush(mut tty: Tty) needs { std.sys.Stdio } {
 /// Switch on. Only what doesn't start as zero.
 pub fn Machine.reset(mut m: Machine) {
     m.cpu.pc = 0xBFC0_0000
-    m.cpu.next_pc = 0xBFC0_0004
     m.cpu.status = 0x40_0000
     for i in 0..16u32 { m.events[i] = NEVER }
     m.events[EVENT_LINE] = 16 * 2153

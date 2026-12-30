@@ -106,13 +106,8 @@ pub fn Recompiler.start(mut jit: Recompiler) needs { Sys } {
     jit.cold_cursor = HOT_SIZE
 }
 
-/// Byte offset in the table for an address in RAM or ROM.
 @overflow(wrap)
-@inline(always)
-priv fn table_offset(pc: u32) -> u32 { if (pc & 0x1F80_0000) == 0 { pc & 0x1F_FFFC } else { 0x20_0000 | (pc & 0x7_FFFC) } }
-
-@overflow(wrap)
-priv fn Recompiler.forget(mut jit: Recompiler, pc: u32) { jit.table[table_offset(pc) >> 2] = 0 }
+priv fn Recompiler.forget(mut jit: Recompiler, pc: u32) { jit.table[code_offset(pc) >> 2] = 0 }
 
 /// Run recompiled code until something needs attention.
 @overflow(wrap)
@@ -121,7 +116,7 @@ pub fn Machine.run_recompiled(mut m: Machine) needs { Jit } {
     m.cpu.cycles_left = left
     let why: u32 = 0
     while true {
-        why = Jit.enter(m.jit.base + ENTER, mut m.cpu, m.jit.table, m.jit.base, table_offset(m.cpu.pc))
+        why = Jit.enter(m.jit.base + ENTER, mut m.cpu, m.jit.table, m.jit.base, code_offset(m.cpu.pc))
         // GTE commands are frequent enough to go straight there and back.
         if why != 1 { break }
         let op = m.fetch(m.cpu.pc)
@@ -132,10 +127,9 @@ pub fn Machine.run_recompiled(mut m: Machine) needs { Jit } {
         if m.cpu.cycles_left <= 0 { break }
     }
     m.clock += (left - m.cpu.cycles_left).to_u64()
-    m.cpu.next_pc = m.cpu.pc + 4
     match why {
         0 => {}
-        1 => m.interpret()
+        1 => m.interpret(1)
         2 => compile(mut m)
         _ => {
             m.clock = m.skip_idle(m.cpu.loop_branch, m.cpu.pc, m.clock)
@@ -291,7 +285,7 @@ priv fn Recompiler.finish(mut jit: Recompiler, to: u32, n: u32) {
     jit.spend(n)
     jit.jump_to(0x8E0F, EXIT_TIME)
     jit.put_bytes(0x858B, 2)
-    jit.put_bytes(table_offset(to), 4)
+    jit.put_bytes(code_offset(to), 4)
     jit.put([0x4C, 0x01, 0xF0, 0xFF, 0xE0])
 }
 
@@ -551,8 +545,8 @@ priv fn compile(mut m: Machine) {
     m.jit.known = 1
     m.jit.cold_count = 0
     // Code that was replaced without a flush is nearly always caught by its first word.
-    if table_offset(from) < 0x20_0000 {
-        m.jit.op_register(0x81, 7, RAM_AT + table_offset(from))
+    if code_offset(from) < 0x20_0000 {
+        m.jit.op_register(0x81, 7, RAM_AT + code_offset(from))
         m.jit.put_bytes(m.read_ram(from), 4)
         let _ = m.jit.jump_to(0x850F, EXIT_MISS)
     }
@@ -595,7 +589,7 @@ priv fn compile(mut m: Machine) {
     m.jit.cold_cursor = m.jit.cursor
     m.jit.cursor = end
     let words = n + 2
-    m.jit.table[table_offset(from) >> 2] = start.to_u32()
+    m.jit.table[code_offset(from) >> 2] = start.to_u32()
     m.jit.blocks[m.jit.block_count] = Block { pc: from, n: words, sum: checksum(m, from, words) }
     m.jit.block_count += 1
     m.jit.pages[(from >> 12) & 511] = true

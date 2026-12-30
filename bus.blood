@@ -1,6 +1,9 @@
 /// What the processor finds at an address: RAM, the BIOS, the scratchpad, and the registers of the devices.
 namespace platelet
 
+/// Where the BIOS starts in `Cpu.ram`.
+pub const BIOS_AT: u32 = 0x8_0000
+
 @inline(always)
 pub fn Machine.read_ram(m: Machine, p: u32) -> u32 { m.cpu.ram[(p >> 2) & 0x7_FFFF] }
 
@@ -8,7 +11,7 @@ pub fn Machine.read_ram(m: Machine, p: u32) -> u32 { m.cpu.ram[(p >> 2) & 0x7_FF
 pub fn Machine.write_ram(mut m: Machine, p: u32, v: u32) { m.cpu.ram[(p >> 2) & 0x7_FFFF] = v }
 
 @inline(always)
-pub fn Machine.read_bios(m: Machine, p: u32) -> u32 { m.bios[(p >> 2) & 0x1_FFFF] }
+pub fn Machine.read_bios(m: Machine, p: u32) -> u32 { m.cpu.ram[BIOS_AT | ((p >> 2) & 0x1_FFFF)] }
 
 /// `old` with `n` bytes (1, 2 or 4) at address `p` replaced.
 @overflow(wrap)
@@ -20,10 +23,11 @@ pub fn merge(old: u32, p: u32, v: u32, n: u32) -> u32 {
     (old & ~(k << s)) | ((v & k) << s)
 }
 
-/// Everything that isn't main RAM. `p` is a physical address, `n` the size in bytes.
+/// Any memory. `p` is a physical address, `n` the size in bytes.
 @overflow(wrap)
 @inline(never)
 pub fn Machine.read_bus(mut m: Machine, p: u32, n: u32) -> u32 {
+    if p < 0x80_0000 { return m.read_ram(p) >> ((p & 3) * 8) }
     if (p >> 10) == 0x7E000 { return m.cpu.scratchpad[(p >> 2) & 255] >> ((p & 3) * 8) }
     if (p >> 12) == 0x1F801 { return read_register(mut m, p & 0xFFF, n) }
     if (p >> 19) == 0x3F8 { return m.read_bios(p) >> ((p & 3) * 8) }
@@ -33,7 +37,8 @@ pub fn Machine.read_bus(mut m: Machine, p: u32, n: u32) -> u32 {
 @overflow(wrap)
 @inline(never)
 pub fn Machine.write_bus(mut m: Machine, p: u32, v: u32, n: u32) {
-    if (p >> 10) == 0x7E000 { m.cpu.scratchpad[(p >> 2) & 255] = merge(m.cpu.scratchpad[(p >> 2) & 255], p, v, n) }
+    if p < 0x80_0000 { m.write_ram(p, merge(m.read_ram(p), p, v, n)) }
+    else if (p >> 10) == 0x7E000 { m.cpu.scratchpad[(p >> 2) & 255] = merge(m.cpu.scratchpad[(p >> 2) & 255], p, v, n) }
     else if (p >> 12) == 0x1F801 { write_register(mut m, p & 0xFFF, v, n) }
 }
 
