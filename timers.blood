@@ -14,12 +14,12 @@ pub struct Timer {
     pub fired: bool
 }
 
-/// Cycles for each 11 ticks, or 0 for a timer that counts scanlines or stands still.
+/// Cycles for each 11 ticks, or 0 for a timer that stands still.
 @overflow(wrap)
 pub fn Timer.rate(m: Machine, i: u32) -> u64 {
     let mode = m.timers[i].mode
     if i == 0 && (mode & 0x100) != 0 { return 7 * m.gpu.dot_divider() }
-    if i == 1 && (mode & 0x100) != 0 { return 0 }
+    if i == 1 && (mode & 0x100) != 0 { return m.line_cycles().to_u64() * 11 }
     if i == 2 {
         if (mode & 7) == 1 || (mode & 7) == 7 { return 0 }
         if (mode & 0x200) != 0 { return 88 }

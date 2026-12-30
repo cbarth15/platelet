@@ -60,7 +60,7 @@ priv fn read_register(mut m: Machine, p: u32, n: u32) -> u32 {
             i | (if on { 0x8000_0000 } else { 0 })
         }
         0x810 => m.gpu.read()
-        0x814 => m.gpu.status()
+        0x814 => m.look_at_gpu()
         0x820 => m.mdec.read()
         0x824 => m.mdec.status()
         _ => {

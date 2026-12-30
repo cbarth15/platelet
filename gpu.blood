@@ -42,7 +42,6 @@ pub struct Gpu {
     pub display_mode: u32
     pub display_off: bool
     pub dma_direction: u32
-    pub line: u32
     pub field: u32
     pub frames: u32
 }
@@ -80,14 +79,15 @@ pub fn Gpu.dot_divider(gpu: Gpu) -> u64 {
     }
 }
 
+/// The status register, while scanline `line` is drawn.
 @overflow(wrap)
-pub fn Gpu.status(gpu: Gpu) -> u32 {
+pub fn Gpu.status(gpu: Gpu, line: u32) -> u32 {
     let s = 0x1C00_0000 | (gpu.texture_page & 0x7FF) | (gpu.mask_set >> 4) | ((gpu.display_mode & 0x3F) << 17) | ((gpu.display_mode & 0x40) << 10) | (gpu.dma_direction << 29)
     if gpu.mask_check { s |= 0x1000 }
     if gpu.display_off { s |= 0x80_0000 }
     if gpu.dma_direction != 0 { s |= 0x200_0000 }
-    let odd = if (gpu.display_mode & 0x20) != 0 { gpu.field } else { gpu.line & 1 }
-    if gpu.line < 240 && odd != 0 { s |= 0x8000_0000 }
+    let odd = if (gpu.display_mode & 0x20) != 0 { gpu.field } else { line & 1 }
+    if line < 240 && odd != 0 { s |= 0x8000_0000 }
     if gpu.field != 0 || (gpu.display_mode & 0x20) == 0 { s |= 0x2000 }
     s
 }

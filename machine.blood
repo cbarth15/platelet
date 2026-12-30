@@ -32,6 +32,8 @@ pub struct Machine {
     /// CPU cycles since the console was switched on, and when the next event is due.
     pub clock: u64
     pub next_event: u64
+    /// When the current frame began.
+    pub frame_start: u64
     /// When each event is due, by its `EVENT_` number.
     pub events: [u64; 16]
     pub irq_status: u32
@@ -76,7 +78,7 @@ pub fn Machine.reset(mut m: Machine) {
     m.cpu.next_pc = 0xBFC0_0004
     m.cpu.status = 0x40_0000
     for i in 0..16u32 { m.events[i] = NEVER }
-    m.events[EVENT_LINE] = 2153
+    m.events[EVENT_LINE] = 16 * 2153
     m.gpu.display_off = true
     m.gpu.display_lines = 0x4_0010
     m.spu.noise = 1
@@ -118,7 +120,7 @@ pub fn Machine.run_events(mut m: Machine) needs { Sys } {
 @inline(never)
 priv fn fire(mut m: Machine, i: u32, t: u64) needs { Sys } {
     match i {
-        0 => end_line(mut m, t)
+        0 => reach_line(mut m, t)
         1 => {
             for k in 0..3u32 { Timer.sync(mut m, k) }
             Timer.plan(mut m)
@@ -134,22 +136,43 @@ priv fn fire(mut m: Machine, i: u32, t: u64) needs { Sys } {
     }
 }
 
-/// One scanline has passed.
+/// Cycles for a scanline.
+pub fn Machine.line_cycles(m: Machine) -> u32 { if (m.gpu.display_mode & 8) != 0 { 2168 } else { 2153 } }
+
+/// The scanline at time `t`.
 @overflow(wrap)
-priv fn end_line(mut m: Machine, t: u64) {
-    let pal = (m.gpu.display_mode & 8) != 0
-    m.events[EVENT_LINE] = t + (if pal { 2168 } else { 2153 })
-    if (m.timers[1].mode & 0x100) != 0 { Timer.advance(mut m, 1, 1) }
-    // Sound is made in batches, of about 45 samples.
-    if m.gpu.line % 16 == 0 { Spu.run(mut m) }
-    m.gpu.line += 1
-    if m.gpu.line == (if pal { 256 } else { 240 }) {
+pub fn Machine.line_at(m: Machine, t: u64) -> u32 { (t - m.frame_start).to_u32() / m.line_cycles() }
+
+/// Come back at the start of scanline `n`, or earlier if that was planned.
+@overflow(wrap)
+pub fn Machine.plan_line(mut m: Machine, n: u32) {
+    m.events[EVENT_LINE] = std.num.min(m.events[EVENT_LINE], m.frame_start + (n * m.line_cycles()).to_u64())
+    m.next_event = std.num.min(m.next_event, m.events[EVENT_LINE])
+}
+
+/// The program reads the GPU's status. It may be waiting for the next scanline.
+pub fn Machine.look_at_gpu(mut m: Machine) -> u32 {
+    let line = m.line_at(m.clock)
+    if (m.gpu.display_mode & 0x20) == 0 { m.plan_line(line + 1) }
+    m.gpu.status(line)
+}
+
+/// Every 16 scanlines, and at the end of a frame: make sound, in batches of about 45 samples. Nothing else needs
+/// to know about a scanline; who asks for the current one gets it from the time.
+@overflow(wrap)
+priv fn reach_line(mut m: Machine, t: u64) {
+    let (picture, all): (u32, u32) = if (m.gpu.display_mode & 8) != 0 { (256, 314) } else { (240, 263) }
+    let line = m.line_at(t)
+    Spu.run(mut m)
+    if line == picture {
         m.gpu.frames += 1
         m.frame_done = true
         m.raise(1)
     }
-    if m.gpu.line >= (if pal { 314 } else { 263 }) {
-        m.gpu.line = 0
+    if line >= all {
+        m.frame_start = t
         m.gpu.field ^= 1
+        line = 0
     }
+    m.plan_line(std.num.min((line | 15) + 1, all))
 }
