@@ -68,6 +68,12 @@ pub struct Transfer {
     pub row: u32
 }
 
+/// From two words of a command. A size of 0 means all of it.
+@overflow(wrap)
+priv fn Transfer.new(at: u32, size: u32) -> Transfer {
+    Transfer { x: at & 1023, y: (at >> 16) & 511, width: ((size - 1) & 1023) + 1, height: (((size >> 16) - 1) & 511) + 1, column: 0, row: 0 }
+}
+
 /// CPU cycles for each 11 ticks of the dot clock, divided by 7.
 pub fn Gpu.dot_divider(gpu: Gpu) -> u64 {
     if (gpu.display_mode & 0x40) != 0 { return 7 }
@@ -207,22 +213,10 @@ pub fn Gpu.gp0(mut gpu: Gpu, w: u32) {
         3 => gpu.draw_sprite(op)
         4 => gpu.copy_rectangle()
         5 => {
-            gpu.upload.x = gpu.command[1] & 1023
-            gpu.upload.y = (gpu.command[1] >> 16) & 511
-            gpu.upload.width = ((gpu.command[2] - 1) & 1023) + 1
-            gpu.upload.height = (((gpu.command[2] >> 16) - 1) & 511) + 1
-            gpu.upload.column = 0
-            gpu.upload.row = 0
+            gpu.upload = Transfer.new(gpu.command[1], gpu.command[2])
             gpu.input = 1
         }
-        6 => {
-            gpu.download.x = gpu.command[1] & 1023
-            gpu.download.y = (gpu.command[1] >> 16) & 511
-            gpu.download.width = ((gpu.command[2] - 1) & 1023) + 1
-            gpu.download.height = (((gpu.command[2] >> 16) - 1) & 511) + 1
-            gpu.download.column = 0
-            gpu.download.row = 0
-        }
+        6 => { gpu.download = Transfer.new(gpu.command[1], gpu.command[2]) }
         _ => match op {
             0xE1 => { gpu.texture_page = c & 0x3FFF }
             0xE2 => { gpu.texture_window = c & 0xF_FFFF }
