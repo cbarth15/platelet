@@ -427,7 +427,7 @@ priv fn play_xa(mut m: Machine) {
     let format = m.cd.sector[19]
     // Sound with 8 bits for a sample is left out.
     if (format & 0x30) != 0 { return }
-    let sides: u64 = if (format & 1) != 0 { 2 } else { 1 }
+    let stereo = (format & 1) != 0
     let rate: u32 = if (format & 4) != 0 { 18_900 } else { 37_800 }
     let samples: [[i16; 256]; 2] = [[0; 256]; 2]
     for group in 0..18u64 {
@@ -436,8 +436,9 @@ priv fn play_xa(mut m: Machine) {
         for unit in 0..8u64 {
             // Only the first four filters exist here.
             let head = m.cd.sector[start + 4 + unit].to_u32() & 0x3F
-            let side = unit % sides
-            let first = unit / sides * 28
+            let side: u64 = if stereo { unit & 1 } else { 0 }
+            let halves = if stereo { unit >> 1 } else { unit }
+            let first = halves * 28
             let history = m.cd.xa_history[side & 1]
             for i in 0..28u64 {
                 let bits = m.cd.sector[start + 16 + i * 4 + unit / 2].to_u32() >> ((unit & 1) * 4).to_u32()
@@ -445,11 +446,14 @@ priv fn play_xa(mut m: Machine) {
             }
             m.cd.xa_history[side & 1] = history
         }
-        for i in 0..224 / sides {
+        // 224 samples, or half for each side.
+        let count: u64 = if stereo { 112 } else { 224 }
+        let right: u64 = if stereo { 1 } else { 0 }
+        for i in 0..count {
             m.cd.xa_phase += 44_100
             while m.cd.xa_phase >= rate {
                 m.cd.xa_phase -= rate
-                m.spu.push_cd(samples[0][i & 255], samples[(sides - 1) & 1][i & 255])
+                m.spu.push_cd(samples[0][i & 255], samples[right][i & 255])
             }
         }
     }
