@@ -20,9 +20,9 @@ thousands of frames per second on one CPU core.
 
 | Speed test | Frames per second | A real PlayStation |
 | --- | --- | --- |
-| 3D homebrew | 2162 | 60 |
-| Retail game, menu | 5281 | 60 |
-| Retail game, full-screen film | 3410 | 60 |
+| 3D homebrew | 1920 | 60 |
+| Retail game, menu | 10563 | 60 |
+| Retail game, full-screen film | 4779 | 60 |
 
 Measured without a window on one core of a Xeon E5-2697 v4 from 2016. Normal play runs at the usual speed; hold Tab
 to fast forward.
@@ -54,9 +54,12 @@ There is also support for game controllers, which hasn't been tried with a real 
 
 - `jit.blood` turns MIPS code into x86-64. `cpu.blood` interprets the odd cases, or everything with `--nojit`.
   Jumping into that new code is the only thing that needs `std.Unsafe`.
-- Loops that only wait are skipped up to the next event.
+- A program that only waits is moved ahead: loops up to the next event (`Machine.skip_idle`), and questions to the GPU
+  up to the next scanline (`Machine.look_at_gpu`).
+- Nothing has to happen on every scanline: the current one is worked out when a program asks for it.
 - `gpu.blood` paints 16 pixels at a time, on the CPU.
 - `mdec.blood` (films) and `spu.blood` (sound) work on whole blocks and batches.
+- [docs/emulator-notes.md](docs/emulator-notes.md) compares all this with other emulators, and lists what didn't pay.
 
 ## How it's small
 
@@ -81,7 +84,8 @@ Each device is a struct in the file that works on it, and `Machine` holds them a
 
 ## What was given up
 
-- **Timing.** Every instruction takes two cycles and DMA is instant. Games that depend on exact timing will break.
+- **Timing.** Every instruction takes two cycles, DMA is instant, and a program that waits may lose a scanline. Games
+  that depend on exact timing will break.
 - **Sound and picture extras:** no reverb and no dithering.
 - **Hardware:** no analog pads (sticks act as the direction pad), multitaps, or second controller or card.
 - **Discs:** no swapping, and only raw images with 2352-byte sectors.
