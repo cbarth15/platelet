@@ -172,10 +172,10 @@ pub struct M {
     pub mcmd: u32,
     pub mrem: u32,
     pub mqt: [u8; 128],
-    pub mst: [i32; 64],
+    pub mst: [i16; 64],
     pub min: [u16; 131072],
     pub minn: u32,
-    pub mout: [u32; 262144],
+    pub mout: [u32; 262148],
     pub moutn: u32,
     pub mop: u32,
     // controller and memory card port

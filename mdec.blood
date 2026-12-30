@@ -1,9 +1,10 @@
 /// The video decoder: a whole transfer is decoded as soon as its last word arrives.
 namespace platelet
 
+/// Where each value of a block goes: two rows share an array of 32-bit words, and 32 marks the upper half.
 const ZIG: [u8; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+    0, 1, 32, 8, 33, 2, 3, 34, 9, 40, 16, 41, 10, 35, 4, 5, 36, 11, 42, 17, 48, 24, 49, 18, 43, 12, 37, 6, 7, 38, 13, 44,
+    19, 50, 25, 56, 57, 26, 51, 20, 45, 14, 39, 15, 46, 21, 52, 27, 58, 59, 28, 53, 22, 47, 23, 54, 29, 60, 61, 30, 55, 31, 62, 63
 ]
 
 pub fn mdec_stat(m: M) -> u32 {
@@ -61,7 +62,8 @@ pub fn mdec_in(mut m: M, w: u32) {
             m.mqt[(i * 2) & 127] = m.min[i].to_u8()
             m.mqt[(i * 2 + 1) & 127] = (m.min[i] >> 8).to_u8()
         } }
-        _ => { for i in 0..64u64 { m.mst[i] = m.min[i].to_i16().to_i32() >> 3 } }
+        // The cosine table, with every two rows interleaved.
+        _ => { for i in 0..64u32 { m.mst[((i >> 4) * 16 + (i & 7) * 2 + ((i >> 3) & 1)) & 63] = m.min[i].to_i16() >> 3 } }
     }
 }
 
@@ -81,7 +83,7 @@ fn mdec_block(m: M, at: u32, qt: u32, mut out: [i32; 64]) -> u32 {
     let p = at
     while p < len && m.min[p & 0x1_FFFF] == 0xFE00 { p += 1 }
     if p >= len { return len }
-    let blk: [i32; 64] = [0; 64]
+    let blk: [i32; 32] = [0; 32]
     let w = m.min[p & 0x1_FFFF].to_u32()
     p += 1
     let q = (w >> 10).to_i32()
@@ -89,7 +91,8 @@ fn mdec_block(m: M, at: u32, qt: u32, mut out: [i32; 64]) -> u32 {
     let k: u32 = 0
     while true {
         if q == 0 { v = s10(w) * 2 }
-        blk[(if q == 0 { k } else { ZIG[k & 63].to_u32() }) & 63] = std.num.clamp(v, -1024, 1023)
+        let z = if q == 0 { ((k >> 4) << 3) | (k & 7) | ((k & 8) << 2) } else { ZIG[k & 63].to_u32() }
+        blk[z & 31] |= (std.num.clamp(v, -1024, 1023) & 0xFFFF) << ((z & 32) >> 1).to_i32()
         if p >= len || k == 63 { break }
         w = m.min[p & 0x1_FFFF].to_u32()
         p += 1
@@ -97,23 +100,30 @@ fn mdec_block(m: M, at: u32, qt: u32, mut out: [i32; 64]) -> u32 {
         if k > 63 { break }
         v = (s10(w) * m.mqt[(qt + k) & 127].to_i32() * q + 4) / 8
     }
-    let tmp: [i32; 64] = [0; 64]
-    idct(blk, mut tmp, m.mst)
-    idct(tmp, mut out, m.mst)
+    idct(blk, mut out, m.mst)
+    for i in 0..4u64 {
+        let (x, y) = (std.simd.i32x8.load_slice(out, i * 16), std.simd.i32x8.load_slice(out, i * 16 + 8))
+        std.simd.i32x8.store_slice((x & all32(0xFFFF)) | (y << 16), mut blk, i * 8)
+    }
+    idct(blk, mut out, m.mst)
     p
 }
 
-/// One pass of the cosine transform, a row of eight at a time. It also swaps rows and columns.
-@overflow(wrap) @inline(never)
-fn idct(a: [i32; 64], mut b: [i32; 64], t: [i32; 64]) {
-    for y in 0..8u32 {
-        let r = all32(0xFFF)
-        for z in 0..8u32 {
-            let c = a[y + z * 8]
-            if c != 0 { r = r + all32(c) * std.simd.i32x8.load_slice(t, (z * 8).to_u64()) }
-        }
-        std.simd.i32x8.store_slice(r >> 13, mut b, (y * 8).to_u64())
+/// One pass of the cosine transform, from pairs of 16-bit values. It also swaps rows and columns.
+@overflow(wrap)
+fn idct(a: [i32; 32], mut b: [i32; 64], t: [i16; 64]) {
+    for y in 0..8u64 {
+        let r = two(a[y], t, 0) + two(a[y + 8], t, 16) + two(a[y + 16], t, 32) + two(a[y + 24], t, 48)
+        std.simd.i32x8.store_slice((r + all32(0xFFF)) >> 13, mut b, y * 8)
     }
+}
+
+/// The share of two input values in eight outputs.
+@inline(always)
+fn two(pair: i32, t: [i16; 64], at: u64) -> simd<i32, 8> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(all32(pair), mut b, 0)
+    std.simd.i16x16.madd(std.simd.i16x16.load(b, 0), std.simd.i16x16.load_slice(t, at))
 }
 
 @inline(always)
@@ -126,7 +136,8 @@ fn tone(l: simd<i32, 8>, d: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.clamp
 /// Four colour values, each for two pixels.
 @inline(always)
 fn twice(c: [i32; 64], i: u32) -> simd<i32, 8> {
-    let (p, q, r, s) = (c[i & 63], c[(i + 1) & 63], c[(i + 2) & 63], c[(i + 3) & 63])
+    let v = std.simd.i32x4.load_slice(c, (i & 60).to_u64())
+    let (p, q, r, s) = (std.simd.i32x4.lane(v, 0), std.simd.i32x4.lane(v, 1), std.simd.i32x4.lane(v, 2), std.simd.i32x4.lane(v, 3))
     std.simd.i32x8.from_array([p, p, q, q, r, r, s, s])
 }
 
@@ -146,7 +157,7 @@ fn mdec_decode(mut m: M) {
     let cb: [i32; 64] = [0; 64]
     let ys: [i32; 64] = [0; 64]
     // One macroblock of finished pixels.
-    let px: [i32; 256] = [0; 256]
+    let px: [u8; 1024] = [0; 1024]
     while true {
         while p < len && m.min[p & 0x1_FFFF] == 0xFE00 { p += 1 }
         if p >= len { break }
@@ -168,24 +179,29 @@ fn mdec_decode(mut m: M) {
             p = mdec_block(m, p, 64, mut cb)
             for n in 0..4u32 {
                 p = mdec_block(m, p, 0, mut ys)
-                for y in 0..8u32 {
-                    let at = ((n >> 1) * 8 + y) / 2 * 8 + (n & 1) * 4
+                for y in 0..4u32 {
+                    let at = ((n >> 1) * 4 + y) * 8 + (n & 1) * 4
                     let (u, v) = (twice(cb, at), twice(cr, at))
-                    let l = std.simd.i32x8.load_slice(ys, (y * 8).to_u64())
-                    let q = tone(l, v * all32(1435)) | (tone(l, all32(0) - u * all32(352) - v * all32(731)) << 8) | (tone(l, u * all32(1815)) << 16)
-                    q = q ^ all32(flip.to_i32())
-                    if !deep { q = ((q >> 3) & all32(0x1F)) | ((q >> 6) & all32(0x3E0)) | ((q >> 9) & all32(0x7C00)) | all32(top.to_i32()) }
-                    std.simd.i32x8.store_slice(q, mut px, (((n >> 1) * 8 + y) * 16 + (n & 1) * 8).to_u64())
+                    let (r, g, b) = (v * all32(1435), all32(0) - u * all32(352) - v * all32(731), u * all32(1815))
+                    for k in 0..2u32 {
+                        let l = std.simd.i32x8.load_slice(ys, (y * 16 + k * 8).to_u64())
+                        let q = (tone(l, r) | (tone(l, g) << 8) | (tone(l, b) << 16)) ^ all32(flip.to_i32())
+                        if !deep { q = ((q >> 3) & all32(0x1F)) | ((q >> 6) & all32(0x3E0)) | ((q >> 9) & all32(0x7C00)) | all32(top.to_i32()) }
+                        std.simd.i32x8.store(q, mut px, (((n >> 1) * 8 + y * 2 + k) * 64 + (n & 1) * 32).to_u64())
+                    }
                 }
             }
-            if deep {
-                for i in 0..64u32 {
-                    let (a, b, c, d) = (px[i * 4].to_u32(), px[i * 4 + 1].to_u32(), px[i * 4 + 2].to_u32(), px[i * 4 + 3].to_u32())
-                    word_out(mut m, a | (b << 24))
-                    word_out(mut m, (b >> 8) | (c << 16))
-                    word_out(mut m, (c >> 16) | (d << 8))
-                }
-            } else { for i in 0..128u32 { word_out(mut m, px[i * 2].to_u32() | (px[i * 2 + 1].to_u32() << 16)) } }
+            // Drop the unused bytes, four pixels at a time.
+            for i in 0..64u64 {
+                let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(px, i * 16), std.simd.u8x16.from_array(if deep { PACK24 } else { PACK15 }))
+                let b: [u8; 16] = [0; 16]
+                std.simd.u8x16.store(v, mut b, 0)
+                std.simd.u32x4.store_slice(std.simd.u32x4.load(b, 0), mut m.mout, (m.moutn & 0x3_FFFF).to_u64())
+                m.moutn += if deep { 3 } else { 2 }
+            }
         }
     }
 }
+
+const PACK24: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 15, 15, 15]
+const PACK15: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 15, 15, 15, 15, 15, 15, 15, 15]

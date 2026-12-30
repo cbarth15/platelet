@@ -3,6 +3,7 @@
 # The program is linked from a static library, so that the linker can leave out all of Blood's runtime that
 # isn't used: that alone is 80 KB.
 set -e
+PATH="$PATH:$HOME/.blood/bin"
 cd "$(dirname "$0")"
 mkdir -p out
 blood build platelet --release --opt "${OPT:-s}" --emit staticlib -o out/libplatelet.a
