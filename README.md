@@ -8,7 +8,7 @@ The program is one file of about 70 KB. It needs SDL2, an x86-64 processor with 
 ## Build and run
 
     ./build.sh
-    cp your-bios.bin ~/.local/share/platelet/bios.bin
+    mkdir -p ~/.local/share/platelet && cp YOUR-BIOS.bin ~/.local/share/platelet/bios.bin
     ./platelet GAME.cue
 
 Building needs `blood` 0.0.28, `clang` and `lld`. `./platelet` without arguments lists the options. A game can be a
@@ -39,7 +39,7 @@ Controllers work too.
 
 ## What's missing
 
-- Reverb, dithering, analog pads, multitaps, a second controller or card, and PAL timing beyond the frame rate.
+- Reverb, dithering, analog pads (sticks act as the direction pad), multitaps, and a second controller or card.
 - Bus timing: every instruction takes two cycles, and DMA is instant. Software that measures this will notice.
 - Disc swapping, and disc images other than raw 2352-byte sectors.
 
