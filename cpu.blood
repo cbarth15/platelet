@@ -101,18 +101,13 @@ pub const TRAP_SHELL: u32 = 0xFC01_0000
 priv const TRAP_CALL: u32 = 0xFC00_0000
 
 @overflow(wrap)
-pub fn word_at(v: [u8], i: u64) -> u32 {
-    v[i].to_u32() | (v[i + 1].to_u32() << 8) | (v[i + 2].to_u32() << 16) | (v[i + 3].to_u32() << 24)
-}
-
-@overflow(wrap)
 priv fn start_program(mut m: Machine) {
-    let to = word_at(m.program, 0x18)
-    let n = std.num.min(word_at(m.program, 0x1C), m.program_len - 0x800).to_u64()
-    for i in 0..n / 4 { m.write_ram(to + i.to_u32() * 4, word_at(m.program, 0x800 + i * 4)) }
-    m.cpu.pc = word_at(m.program, 0x10)
-    m.cpu.r[28] = word_at(m.program, 0x14)
-    let sp = word_at(m.program, 0x30) + word_at(m.program, 0x34)
+    let to = std.bytes.load_u32_le(m.program, 0x18)
+    let n = std.num.min(std.bytes.load_u32_le(m.program, 0x1C), m.program_len - 0x800).to_u64()
+    for i in 0..n / 4 { m.write_ram(to + i.to_u32() * 4, std.bytes.load_u32_le(m.program, 0x800 + i * 4)) }
+    m.cpu.pc = std.bytes.load_u32_le(m.program, 0x10)
+    m.cpu.r[28] = std.bytes.load_u32_le(m.program, 0x14)
+    let sp = std.bytes.load_u32_le(m.program, 0x30) + std.bytes.load_u32_le(m.program, 0x34)
     if sp != 0 {
         m.cpu.r[29] = sp
         m.cpu.r[30] = sp

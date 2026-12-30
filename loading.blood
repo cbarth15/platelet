@@ -28,7 +28,7 @@ priv fn Machine.load_bios(mut m: Machine, path: str) needs { std.sys.Fs } fails 
     if bytes.len() < 524288 {
         fail Error { message: "No BIOS. Put one at ~/.local/share/platelet/bios.bin, or name it with --bios." }
     }
-    for i in 0..131072u32 { m.cpu.ram[BIOS_AT | i] = word_at(bytes, i.to_u64() * 4) }
+    for i in 0..131072u32 { m.cpu.ram[BIOS_AT | i] = std.bytes.load_u32_le(bytes, i.to_u64() * 4) }
 }
 
 priv fn Machine.load_game(mut m: Machine, path: str) needs { Sys, std.sys.Fs } fails { Error } {

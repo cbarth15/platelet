@@ -94,11 +94,11 @@ pub fn Dma.start(mut m: Machine, channel: u32) {
             if m.jit.pages[(base >> 12) & 511] || m.jit.pages[(a >> 12) & 511] { Recompiler.recheck(mut m) }
         }
         4 => { for _ in 0..n {
-            let t = m.spu.transfer_address & 0x7_FFFC
+            let t = (m.spu.transfer_address & 0x7_FFFC).to_u64()
             if (ctl & 1) != 0 {
                 let v = m.read_ram(a)
-                for k in 0..4u32 { m.spu.ram[t | k] = (v >> (k * 8)).to_u8() }
-            } else { m.write_ram(a, m.spu.ram[t].to_u32() | (m.spu.ram[t | 1].to_u32() << 8) | (m.spu.ram[t | 2].to_u32() << 16) | (m.spu.ram[t | 3].to_u32() << 24)) }
+                std.bytes.store_u32_le_slice(mut m.spu.ram, t, v)
+            } else { m.write_ram(a, std.bytes.load_u32_le(m.spu.ram, t)) }
             m.spu.transfer_address = (m.spu.transfer_address + 4) & 0x7_FFFF
             a += step
         } }

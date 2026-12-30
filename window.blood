@@ -78,12 +78,12 @@ pub fn Window.close(move w: Window) needs { Sdl } {
 pub fn Window.read_input(mut w: Window, mut sio: Sio) needs { Sdl } {
     let event: [u8; 64] = [0; 64]
     while Sdl.poll_event(mut event) != 0 {
-        let kind = word_at(event, 0)
+        let kind = std.bytes.load_u32_le(event, 0)
         match kind {
             QUIT => { w.closed = true }
             KEY_DOWN | KEY_UP => {
                 let repeated = event[13] != 0
-                match word_at(event, 16) {
+                match std.bytes.load_u32_le(event, 16) {
                     KEY_ESCAPE => { w.closed = true }
                     KEY_TAB => { w.fast = kind == KEY_DOWN }
                     KEY_F11 => { if kind == KEY_DOWN && !repeated { w.toggle_full_screen() } }
@@ -100,11 +100,11 @@ pub fn Window.read_input(mut w: Window, mut sio: Sio) needs { Sdl } {
                     5 => (0, 0x200)
                     _ => (0, 0)
                 }
-                let value = word_at(event, 16).to_i16()
+                let value = std.bytes.load_u32_le(event, 16).to_i16()
                 sio.set_buttons(low, value < -16000)
                 sio.set_buttons(high, value > 16000)
             }
-            CONTROLLER_ADDED => { let _ = Sdl.open_controller(word_at(event, 8).to_i32()) }
+            CONTROLLER_ADDED => { let _ = Sdl.open_controller(std.bytes.load_u32_le(event, 8).to_i32()) }
             _ => {}
         }
     }
