@@ -79,12 +79,12 @@ differences in the picture.
 
     blood test
 
-checks the plain arithmetic, and
+checks the plain arithmetic.
 
-    python3 tests/run.py ./platelet-bench BIOS TESTS_DIR [filter]
+    ./platelet-bench FRAMES PREFIX PRESSES [options] GAME
 
-compares with the console recordings in ps1-tests (needs Python with NumPy and Pillow).
-`platelet-bench FRAMES PREFIX PRESSES [options] GAME` runs without a window at full speed; see `bench.blood`.
+runs a game without a window at full speed, and saves the last picture, the video memory and the sound, to compare
+with the recordings in ps1-tests; `--tty` prints the text that a test writes. See `bench.blood`.
 
 ## License
 
