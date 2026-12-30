@@ -11,7 +11,7 @@ pub struct Mdec {
     /// A transfer to RAM waits for more output.
     pub dma_waiting: bool
 
-    /// For brightness, then for colour.
+    /// For the brightness of a block, and then for its colour.
     pub quantizers: [u8; 128]
     pub cosines: [i16; 64]
     pub input: [u16; 131072]
@@ -19,17 +19,29 @@ pub struct Mdec {
     pub output: [u32; 262148]
 }
 
+// What a command wants, in its upper three bits.
+priv const MDEC_DECODE: u32 = 1
+priv const MDEC_SET_QUANTIZERS: u32 = 2
+priv const MDEC_SET_COSINES: u32 = 3
+
+/// Fills up the space between blocks.
+priv const PADDING: u16 = 0xFE00
+
 /// Where each value of a block goes: two rows share an array of 32-bit words, and 32 marks the upper half.
 priv const ZIGZAG: [u8; 64] = [
-    0, 1, 32, 8, 33, 2, 3, 34, 9, 40, 16, 41, 10, 35, 4, 5, 36, 11, 42, 17, 48, 24, 49, 18, 43, 12, 37, 6, 7, 38, 13, 44,
-    19, 50, 25, 56, 57, 26, 51, 20, 45, 14, 39, 15, 46, 21, 52, 27, 58, 59, 28, 53, 22, 47, 23, 54, 29, 60, 61, 30, 55, 31, 62, 63
+    0, 1, 32, 8, 33, 2, 3, 34, 9, 40, 16, 41, 10, 35, 4, 5,
+    36, 11, 42, 17, 48, 24, 49, 18, 43, 12, 37, 6, 7, 38, 13, 44,
+    19, 50, 25, 56, 57, 26, 51, 20, 45, 14, 39, 15, 46, 21, 52, 27,
+    58, 59, 28, 53, 22, 47, 23, 54, 29, 60, 61, 30, 55, 31, 62, 63
 ]
 
 pub fn Mdec.status(mdec: Mdec) -> u32 {
-    let s = ((mdec.command >> 3) & 0x780_0000) | (if mdec.words_left == 0 { 0xFFFF } else { mdec.words_left - 1 })
-    if mdec.output_at >= mdec.output_len { s |= 0x8000_0000 } else { s |= 0x800_0000 }
-    if mdec.words_left != 0 { s |= 0x2000_0000 }
-    s | 0x1000_0000
+    // The settings of the last command. It always wants input.
+    let status = ((mdec.command >> 3) & 0x780_0000) | 0x1000_0000
+    let is_empty = mdec.output_at >= mdec.output_len
+    status |= if is_empty { 0x8000_0000 } else { 0x800_0000 }
+    // How many words of the command are missing, less one.
+    if mdec.words_left == 0 { status | 0xFFFF } else { status | 0x2000_0000 | (mdec.words_left - 1) }
 }
 
 pub fn Mdec.control(mut mdec: Mdec, v: u32) {
@@ -55,9 +67,9 @@ pub fn Mdec.write(mut m: Machine, w: u32) {
     if m.mdec.words_left == 0 {
         m.mdec.command = w
         m.mdec.words_left = match w >> 29 {
-            1 => w & 0xFFFF
-            2 => if (w & 1) != 0 { 32 } else { 16 }
-            3 => 32
+            MDEC_DECODE => w & 0xFFFF
+            MDEC_SET_QUANTIZERS => if (w & 1) != 0 { 32 } else { 16 }
+            MDEC_SET_COSINES => 32
             _ => 0
         }
         m.mdec.input_len = 0
@@ -69,19 +81,24 @@ pub fn Mdec.write(mut m: Machine, w: u32) {
     m.mdec.words_left -= 1
     if m.mdec.words_left != 0 { return }
     match m.mdec.command >> 29 {
-        1 => {
+        MDEC_DECODE => {
             m.mdec.decode()
-            if m.mdec.dma_waiting {
-                m.mdec.dma_waiting = false
-                Dma.start(mut m, DMA_FROM_MDEC)
+            if m.mdec.dma_waiting { Dma.start(mut m, DMA_FROM_MDEC) }
+        }
+        MDEC_SET_QUANTIZERS => {
+            for i in 0..std.num.min(m.mdec.input_len, 64) {
+                m.mdec.quantizers[(i * 2) & 127] = m.mdec.input[i].to_u8()
+                m.mdec.quantizers[(i * 2 + 1) & 127] = (m.mdec.input[i] >> 8).to_u8()
             }
         }
-        2 => { for i in 0..std.num.min(m.mdec.input_len, 64) {
-            m.mdec.quantizers[(i * 2) & 127] = m.mdec.input[i].to_u8()
-            m.mdec.quantizers[(i * 2 + 1) & 127] = (m.mdec.input[i] >> 8).to_u8()
-        } }
-        // The cosine table, with every two rows interleaved.
-        _ => { for i in 0..64u32 { m.mdec.cosines[((i >> 4) * 16 + (i & 7) * 2 + ((i >> 3) & 1)) & 63] = m.mdec.input[i].to_i16() >> 3 } }
+        // Every two rows are interleaved.
+        _ => {
+            for i in 0..64u32 {
+                let (row, column) = (i >> 3, i & 7)
+                let at = (row >> 1) * 16 + column * 2 + (row & 1)
+                m.mdec.cosines[at & 63] = m.mdec.input[i].to_i16() >> 3
+            }
+        }
     }
 }
 
@@ -95,54 +112,65 @@ priv fn Mdec.push_word(mut mdec: Mdec, w: u32) {
 @overflow(wrap)
 priv fn signed10(v: u32) -> i32 { (v << 22).to_i32() >> 22 }
 
-/// Unpack one 8x8 block starting at `at`, and undo its cosine transform. Returns where the next one starts.
+/// Where the next block starts, from `at` on.
 @overflow(wrap)
-priv fn Mdec.decode_block(mdec: Mdec, at: u32, qt: u32, mut out: [i32; 64]) -> u32 {
+priv fn Mdec.skip_padding(mdec: Mdec, at: u32) -> u32 {
+    let start = at
+    while start < mdec.input_len && mdec.input[start & 0x1_FFFF] == PADDING { start += 1 }
+    start
+}
+
+/// Unpack one 8x8 block starting at `at`, and undo its cosine transform. Its quantizers start at `table`.
+/// Returns where the block ends.
+@overflow(wrap)
+priv fn Mdec.decode_block(mdec: Mdec, at: u32, table: u32, mut out: [i32; 64]) -> u32 {
     let len = mdec.input_len
-    let p = at
-    while p < len && mdec.input[p & 0x1_FFFF] == 0xFE00 { p += 1 }
+    let p = mdec.skip_padding(at)
     if p >= len { return len }
-    let blk: [i32; 32] = [0; 32]
-    let w = mdec.input[p & 0x1_FFFF].to_u32()
+    let packed: [i32; 32] = [0; 32]
+    // Each word has a value and how many zeros come before it; the first one has a scale instead.
+    let word = mdec.input[p & 0x1_FFFF].to_u32()
     p += 1
-    let q = (w >> 10).to_i32()
-    let v = signed10(w) * mdec.quantizers[qt & 127].to_i32()
+    let scale = (word >> 10).to_i32()
+    let v = signed10(word) * mdec.quantizers[table & 127].to_i32()
     let k: u32 = 0
     while true {
-        if q == 0 { v = signed10(w) * 2 }
-        let z = if q == 0 { ((k >> 4) << 3) | (k & 7) | ((k & 8) << 2) } else { ZIGZAG[k & 63].to_u32() }
-        blk[z & 31] |= (std.num.clamp(v, -1024, 1023) & 0xFFFF) << ((z & 32) >> 1).to_i32()
+        // With a scale of 0, the values are what they are, row by row.
+        if scale == 0 { v = signed10(word) * 2 }
+        let place = if scale == 0 { ((k >> 4) << 3) | (k & 7) | ((k & 8) << 2) } else { ZIGZAG[k & 63].to_u32() }
+        packed[place & 31] |= (std.num.clamp(v, -1024, 1023) & 0xFFFF) << ((place & 32) >> 1).to_i32()
         if p >= len || k == 63 { break }
-        w = mdec.input[p & 0x1_FFFF].to_u32()
+        word = mdec.input[p & 0x1_FFFF].to_u32()
         p += 1
-        k += (w >> 10) + 1
+        k += (word >> 10) + 1
         if k > 63 { break }
-        v = (signed10(w) * mdec.quantizers[(qt + k) & 127].to_i32() * q + 4) / 8
+        v = (signed10(word) * mdec.quantizers[(table + k) & 127].to_i32() * scale + 4) / 8
     }
-    idct(blk, mut out, mdec.cosines)
+    transform(packed, mut out, mdec.cosines)
     for i in 0..4u64 {
         let (x, y) = (std.simd.i32x8.load_slice(out, i * 16), std.simd.i32x8.load_slice(out, i * 16 + 8))
-        std.simd.i32x8.store_slice((x & splat32(0xFFFF)) | (y << 16), mut blk, i * 8)
+        std.simd.i32x8.store_slice((x & splat32(0xFFFF)) | (y << 16), mut packed, i * 8)
     }
-    idct(blk, mut out, mdec.cosines)
+    transform(packed, mut out, mdec.cosines)
     p
 }
 
 /// One pass of the cosine transform, from pairs of 16-bit values. It also swaps rows and columns.
 @overflow(wrap)
-priv fn idct(a: [i32; 32], mut b: [i32; 64], t: [i16; 64]) {
+priv fn transform(packed: [i32; 32], mut out: [i32; 64], cosines: [i16; 64]) {
     for y in 0..8u64 {
-        let r = pair_products(a[y], t, 0) + pair_products(a[y + 8], t, 16) + pair_products(a[y + 16], t, 32) + pair_products(a[y + 24], t, 48)
-        std.simd.i32x8.store_slice((r + splat32(0xFFF)) >> 13, mut b, y * 8)
+        let upper = pair_products(packed[y], cosines, 0) + pair_products(packed[y + 8], cosines, 16)
+        let lower = pair_products(packed[y + 16], cosines, 32) + pair_products(packed[y + 24], cosines, 48)
+        std.simd.i32x8.store_slice((upper + lower + splat32(0xFFF)) >> 13, mut out, y * 8)
     }
 }
 
 /// The share of two input values in eight outputs.
 @inline(always)
-priv fn pair_products(pair: i32, t: [i16; 64], at: u64) -> simd<i32, 8> {
-    let b: [u8; 32] = [0; 32]
-    std.simd.i32x8.store(splat32(pair), mut b, 0)
-    std.simd.i16x16.madd(std.simd.i16x16.load(b, 0), std.simd.i16x16.load_slice(t, at))
+priv fn pair_products(pair: i32, cosines: [i16; 64], at: u64) -> simd<i32, 8> {
+    let bytes: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(splat32(pair), mut bytes, 0)
+    std.simd.i16x16.madd(std.simd.i16x16.load(bytes, 0), std.simd.i16x16.load_slice(cosines, at))
 }
 
 @inline(always)
@@ -151,77 +179,106 @@ priv fn splat32(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
 /// Add a colour difference to the brightness; the result is a byte.
 @overflow(wrap)
 @inline(always)
-priv fn to_bytes(l: simd<i32, 8>, d: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.clamp(l + (d >> 10), -128, 127) & splat32(255) }
+priv fn to_bytes(brightness: simd<i32, 8>, difference: simd<i32, 8>) -> simd<i32, 8> {
+    std.simd.i32x8.clamp(brightness + (difference >> 10), -128, 127) & splat32(255)
+}
 
 /// Four colour values, each for two pixels.
 @inline(always)
-priv fn double_pixels(c: [i32; 64], i: u32) -> simd<i32, 8> {
-    let v = std.simd.i32x4.load_slice(c, (i & 60).to_u64())
-    let (p, q, r, s) = (std.simd.i32x4.lane(v, 0), std.simd.i32x4.lane(v, 1), std.simd.i32x4.lane(v, 2), std.simd.i32x4.lane(v, 3))
-    std.simd.i32x8.from_array([p, p, q, q, r, r, s, s])
+priv fn double_pixels(values: [i32; 64], at: u32) -> simd<i32, 8> {
+    let v = std.simd.i32x4.load_slice(values, (at & 60).to_u64())
+    let (a, b) = (std.simd.i32x4.lane(v, 0), std.simd.i32x4.lane(v, 1))
+    let (c, d) = (std.simd.i32x4.lane(v, 2), std.simd.i32x4.lane(v, 3))
+    std.simd.i32x8.from_array([a, a, b, b, c, c, d, d])
 }
 
+/// 16 by 16 pixels in progress.
+priv struct Macroblock {
+    /// How much redder and bluer than grey, for two by two pixels each.
+    red: [i32; 64]
+    blue: [i32; 64]
+    /// One quarter.
+    brightness: [i32; 64]
+    /// Four bytes each.
+    pixels: [u8; 1024]
+}
+
+/// Decode everything that has arrived.
 @overflow(wrap)
 priv fn Mdec.decode(mut mdec: Mdec) {
     if mdec.output_at >= mdec.output_len {
         mdec.output_len = 0
         mdec.output_at = 0
     }
+    // Pixels of 4 or 8 bits are grey, those of 24 or 15 have colours.
     let depth = (mdec.command >> 27) & 3
-    let flip: u32 = if (mdec.command & 0x400_0000) != 0 { 0 } else { 0x80_8080 }
-    let deep = depth == 2
-    let top: u32 = if (mdec.command & 0x200_0000) != 0 { 0x8000 } else { 0 }
-    let p: u32 = 0
-    let len = mdec.input_len
-    let cr: [i32; 64] = [0; 64]
-    let cb: [i32; 64] = [0; 64]
-    let ys: [i32; 64] = [0; 64]
-    // One macroblock of finished pixels.
-    let px: [u8; 1024] = [0; 1024]
-    while true {
-        while p < len && mdec.input[p & 0x1_FFFF] == 0xFE00 { p += 1 }
-        if p >= len { break }
-        if depth < 2 {
-            p = mdec.decode_block(p, 0, mut ys)
-            // Eight pixels of 4 bits to a word, or four of 8 bits.
-            let each: u32 = if depth == 0 { 4 } else { 8 }
-            let w: u32 = 0
-            for i in 0..64u32 {
-                let q = (std.num.clamp(ys[i], -128, 127).to_u32() ^ flip) & 255
-                w |= (q >> (8 - each)) << (i * each)
-                if ((i + 1) * each) % 32 == 0 {
-                    mdec.push_word(w)
-                    w = 0
-                }
-            }
-        } else {
-            p = mdec.decode_block(p, 64, mut cr)
-            p = mdec.decode_block(p, 64, mut cb)
-            for n in 0..4u32 {
-                p = mdec.decode_block(p, 0, mut ys)
-                for y in 0..4u32 {
-                    let at = ((n >> 1) * 4 + y) * 8 + (n & 1) * 4
-                    let (u, v) = (double_pixels(cb, at), double_pixels(cr, at))
-                    let (r, g, b) = (v * splat32(1435), splat32(0) - u * splat32(352) - v * splat32(731), u * splat32(1815))
-                    for k in 0..2u32 {
-                        let l = std.simd.i32x8.load_slice(ys, (y * 16 + k * 8).to_u64())
-                        let q = (to_bytes(l, r) | (to_bytes(l, g) << 8) | (to_bytes(l, b) << 16)) ^ splat32(flip.to_i32())
-                        if !deep { q = ((q >> 3) & splat32(0x1F)) | ((q >> 6) & splat32(0x3E0)) | ((q >> 9) & splat32(0x7C00)) | splat32(top.to_i32()) }
-                        std.simd.i32x8.store(q, mut px, (((n >> 1) * 8 + y * 2 + k) * 64 + (n & 1) * 32).to_u64())
-                    }
-                }
-            }
-            // Drop the unused bytes, four pixels at a time.
-            for i in 0..64u64 {
-                let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(px, i * 16), std.simd.u8x16.from_array(if deep { PACK24 } else { PACK15 }))
-                let b: [u8; 16] = [0; 16]
-                std.simd.u8x16.store(v, mut b, 0)
-                std.simd.u32x4.store_slice(std.simd.u32x4.load(b, 0), mut mdec.output, (mdec.output_len & 0x3_FFFF).to_u64())
-                mdec.output_len += if deep { 3 } else { 2 }
-            }
+    let block = Macroblock { red: [0; 64], blue: [0; 64], brightness: [0; 64], pixels: [0; 1024] }
+    let at = mdec.skip_padding(0)
+    while at < mdec.input_len {
+        if depth < 2 { mdec.decode_grey(mut block, mut at, if depth == 0 { 4 } else { 8 }) }
+        else { mdec.decode_colour(mut block, mut at, depth == 2) }
+        at = mdec.skip_padding(at)
+    }
+}
+
+/// The bits to flip in finished pixels, unless the program wants them with a sign.
+priv fn Mdec.sign_bits(mdec: Mdec) -> u32 { if (mdec.command & 0x400_0000) != 0 { 0 } else { 0x80_8080 } }
+
+/// 8 by 8 pixels of `bits` bits.
+@overflow(wrap)
+priv fn Mdec.decode_grey(mut mdec: Mdec, mut block: Macroblock, mut at: u32, bits: u32) {
+    at = mdec.decode_block(at, 0, mut block.brightness)
+    let word: u32 = 0
+    for i in 0..64u32 {
+        let pixel = (std.num.clamp(block.brightness[i], -128, 127).to_u32() ^ mdec.sign_bits()) & 255
+        word |= (pixel >> (8 - bits)) << (i * bits)
+        if ((i + 1) * bits) % 32 == 0 {
+            mdec.push_word(word)
+            word = 0
         }
     }
 }
 
-priv const PACK24: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 15, 15, 15]
-priv const PACK15: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 15, 15, 15, 15, 15, 15, 15, 15]
+@overflow(wrap)
+priv fn Mdec.decode_colour(mut mdec: Mdec, mut block: Macroblock, mut at: u32, deep: bool) {
+    let sign_bits = splat32(mdec.sign_bits().to_i32())
+    let highest_bit: simd<i32, 8> = splat32(if (mdec.command & 0x200_0000) != 0 { 0x8000 } else { 0 })
+    at = mdec.decode_block(at, 64, mut block.red)
+    at = mdec.decode_block(at, 64, mut block.blue)
+    for quarter in 0..4u32 {
+        at = mdec.decode_block(at, 0, mut block.brightness)
+        let (right, lower) = (quarter & 1, quarter >> 1)
+        // Two lines share their colours.
+        for y in 0..4u32 {
+            let from = (lower * 4 + y) * 8 + right * 4
+            let (u, v) = (double_pixels(block.blue, from), double_pixels(block.red, from))
+            let red = v * splat32(1435)
+            let green = splat32(0) - u * splat32(352) - v * splat32(731)
+            let blue = u * splat32(1815)
+            for line in 0..2u32 {
+                let light = std.simd.i32x8.load_slice(block.brightness, (y * 16 + line * 8).to_u64())
+                let rgb = to_bytes(light, red) | (to_bytes(light, green) << 8) | (to_bytes(light, blue) << 16)
+                rgb = rgb ^ sign_bits
+                if !deep {
+                    rgb = ((rgb >> 3) & splat32(0x1F)) | ((rgb >> 6) & splat32(0x3E0)) | ((rgb >> 9) & splat32(0x7C00))
+                    rgb = rgb | highest_bit
+                }
+                let to = ((lower * 8 + y * 2 + line) * 16 + right * 8) * 4
+                std.simd.i32x8.store(rgb, mut block.pixels, to.to_u64())
+            }
+        }
+    }
+    // Drop the unused bytes, four pixels at a time.
+    let used = std.simd.u8x16.from_array(if deep { USED_24 } else { USED_15 })
+    for i in 0..64u64 {
+        let bytes: [u8; 16] = [0; 16]
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(block.pixels, i * 16), used), mut bytes, 0)
+        let to = (mdec.output_len & 0x3_FFFF).to_u64()
+        std.simd.u32x4.store_slice(std.simd.u32x4.load(bytes, 0), mut mdec.output, to)
+        mdec.output_len += if deep { 3 } else { 2 }
+    }
+}
+
+/// The bytes that count in four pixels. The rest is written over by the next four.
+priv const USED_24: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 15, 15, 15]
+priv const USED_15: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 15, 15, 15, 15, 15, 15, 15, 15]

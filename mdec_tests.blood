@@ -13,7 +13,7 @@ test "a video block with only an average is flat" {
     let a: [i32; 32] = [0; 32]
     let b: [i32; 64] = [0; 64]
     a[0] = 800
-    idct(a, mut b, t)
+    transform(a, mut b, t)
     for x in 0..8u32 {
         assert b[x] == b[0]
         assert b[x + 8] == 0
