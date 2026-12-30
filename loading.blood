@@ -13,10 +13,7 @@ pub fn Machine.load(mut m: Machine, options: Options) needs { Sdl, Sys, std.sys.
         m.load_game(game)?
         if !options.intro { m.cpu.ram[BIOS_AT | 0x6000] = TRAP_SHELL }
     }
-    m.sio.format_card()
-    // Without a file, the card is a new one.
-    let saved = std.sys.Fs.read(options.card_path()) ?? []
-    let _ = m.sio.card.copy_from(saved)
+    m.sio.load_card(options.card_path())?
     if options.recompile { m.jit.start() }
 }
 
@@ -108,9 +105,28 @@ priv fn next_number(line: [u8], mut at: u64) -> u32 {
     number
 }
 
+/// Only a missing file means a new card. After any other trouble the program stops, because the next time the game saves
+/// something would replace what is in the file.
+priv fn Sio.load_card(mut sio: Sio, path: str) needs { std.sys.Fs } fails { Error } {
+    sio.format_card()
+    let saved = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        std.sys.IoError { .. } => fail Error { message: "Can't read this memory card: $path" }
+    }
+    if saved.len() != sio.card.len() { fail Error { message: "This memory card has the wrong size: $path" } }
+    let _ = sio.card.copy_from(saved)
+}
+
 /// Save the memory card if something changed. If that fails, it's tried again the next time.
+///
+/// The old file stays until the new one is safely on the disk, so there is a whole card even after a power cut.
 pub fn Sio.save_card(mut sio: Sio, path: str) needs { std.sys.Fs } {
     if !sio.card_changed { return }
-    std.sys.Fs.write(path, sio.card.to_vec()) catch { std.sys.IoError { .. } => return }
+    let file = std.sys.Fs.open("$path.new", .Truncate) catch { std.sys.IoError { .. } => return }
+    let written = try std.sys.Fs.write_all(file, sio.card)
+    let synced = try std.sys.Fs.sync(file, .Ordered)
+    std.sys.Fs.close_quiet(move file)
+    if written.is_err() || synced.is_err() { return }
+    std.sys.Fs.rename("$path.new", path) catch { std.sys.IoError { .. } => return }
     sio.card_changed = false
 }
