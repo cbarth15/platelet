@@ -2,7 +2,7 @@
 
 **A simple, fast and small PlayStation emulator, written in [Blood](https://blood-lang.org).**
 
-The whole emulator is a single program of **under 200 KB**, recompiler included, and it runs PS1 software at
+The whole emulator is a single program of **under 160 KB**, recompiler included, and it runs PS1 software at
 thousands of frames per second on one CPU core.
 
 > **Simple code and speed come first here, and game compatibility pays for it.** Platelet leaves out hardware details
@@ -12,7 +12,7 @@ thousands of frames per second on one CPU core.
 
 ## The idea
 
-1. **Simple.** About 4,000 lines of Blood that are meant to be read, and no plugins, settings or menus: one command
+1. **Simple.** About 4,100 lines of Blood that are meant to be read, and no plugins, settings or menus: one command
    starts a game.
 2. **Fast.** When accuracy costs speed, speed wins.
 3. **Small.** Every feature has to earn its bytes.
@@ -65,9 +65,9 @@ There is also support for game controllers, which hasn't been tried with a real 
 
 - The console is one zeroed block of memory (`machine.blood`), so the system only hands out the parts that a game uses.
 - `--opt s --lto full` builds for size, and leaves out whatever isn't used. A plain `blood build` makes a program
-  that's almost 100 KB larger. The few loops that lost speed that way are written out as vectors.
+  that's about 85 KB larger. The few loops that lost speed that way are written out as vectors.
 - More than half of the program is Blood's runtime, and its code for text and files.
-- SDL2 is a shared library and isn't part of the 200 KB.
+- SDL2 is a shared library and isn't part of the 160 KB.
 
 ## Finding your way
 
