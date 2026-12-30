@@ -75,27 +75,25 @@ pub fn Spu.write(mut m: Machine, p: u32, v: u32) {
         if (p & 15) == 14 { m.spu.voices[(p >> 4) % 24].repeat_address = v << 3 }
         return
     }
+    // One bit for each voice, in two halfwords.
+    let chosen = v << ((p & 2) * 8)
     match p {
-        0x188 | 0x18A => { for k in 0..16u32 { if ((v >> k) & 1) != 0 {
-            let i = k + (p & 2) * 8
-            if i < 24 {
+        0x188 | 0x18A => {
+            for i in 0..24u32 { if ((chosen >> i) & 1) != 0 {
                 m.spu.voices[i].address = m.spu.registers[i * 8 + 3].to_u32() << 3
                 m.spu.voices[i].position = 28 << 12
                 m.spu.voices[i].phase = 1
                 m.spu.voices[i].level = 0
                 m.spu.voices[i].wait = 0
-                m.spu.ended &= ~(1 << i)
                 m.spu.voices[i].samples[27] = 0
                 m.spu.voices[i].samples[28] = 0
-            }
+            } }
+            m.spu.ended &= ~chosen
+        }
+        0x18C | 0x18E => { for i in 0..24u32 { if ((chosen >> i) & 1) != 0 && m.spu.voices[i].phase != 0 {
+            m.spu.voices[i].phase = 4
+            m.spu.voices[i].wait = 0
         } } }
-        0x18C | 0x18E => { for k in 0..16u32 {
-            let i = k + (p & 2) * 8
-            if ((v >> k) & 1) != 0 && i < 24 && m.spu.voices[i].phase != 0 {
-                m.spu.voices[i].phase = 4
-                m.spu.voices[i].wait = 0
-            }
-        } }
         0x1A6 => { m.spu.transfer_address = v << 3 }
         0x1A8 => {
             m.spu.ram[m.spu.transfer_address & 0x7_FFFF] = v.to_u8()
