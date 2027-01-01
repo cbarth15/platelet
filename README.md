@@ -32,7 +32,7 @@ instead of 170, 20% more of them per real second.
 ## Build and run
 
 Platelet runs on x86-64 Linux, on processors with AVX2. It needs SDL2 (the library is enough, no headers), and a PS1
-BIOS image that you supply yourself (tested with SCPH-5501). Building takes [`blood`](https://blood-lang.org) 0.0.28,
+BIOS image that you supply yourself (tested with SCPH-5501). Building takes [`blood`](https://blood-lang.org) 0.0.30,
 `clang` and `lld`.
 
     blood build --opt s --lto full
