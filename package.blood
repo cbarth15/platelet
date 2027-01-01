@@ -3,7 +3,7 @@ Package {
     name: "platelet"
     version: "0.1.0"
     entry: "platelet.main"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     // Reads the BIOS and games, writes memory cards. No network, and it starts no other programs.
     caps: [.Fs, .Env, .Stdio]
     // Every native function that Platelet itself can call, by what it is for.
